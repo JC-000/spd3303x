@@ -11,6 +11,7 @@ import fcntl
 import os
 import socket
 import struct
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -85,7 +86,11 @@ class _FileLock:
         self._fd: int | None = None
 
     def acquire(self) -> None:
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o666)
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o666)
+        except OSError as e:
+            raise TransportError(f"cannot open the lock file {self.path} ({e.strerror}): another user "
+                                 "may own it; set SPD3303X_LOCK_FILE to a path you can write") from e
         deadline = time.monotonic() + self.timeout
         while True:
             try:
@@ -141,10 +146,12 @@ class UsbTransport(Transport):
         self._usb, self._util = usb.core, usb.util
         devs = list_usb()
         if serial:
+            unreadable = any(not d.serial for d in devs)
             devs = [d for d in devs if d.serial == serial]
             if not devs:
-                raise TransportError(f"no SPD3303X with USB serial {serial!r} on USB "
-                                     "(run `spd3303x devices`)")
+                hint = ("; a supply is there whose serial number cannot be read: on Linux, check "
+                        "the udev rule in the README" if unreadable else " (run `spd3303x devices`)")
+                raise TransportError(f"no SPD3303X with USB serial {serial!r} on USB{hint}")
         elif not devs:
             raise TransportError("no Siglent SPD3000-series supply found on USB")
         elif len(devs) > 1:
@@ -164,6 +171,14 @@ class UsbTransport(Transport):
                 self._dev.set_configuration()
             except usb.core.USBError:
                 pass  # already configured (e.g. by another libusb user that released it)
+            if sys.platform.startswith("linux"):
+                # Linux binds its usbtmc kernel driver to the supply; libusb
+                # cannot claim the interface until it lets go (untested here).
+                try:
+                    if self._dev.is_kernel_driver_active(0):
+                        self._dev.detach_kernel_driver(0)
+                except (usb.core.USBError, NotImplementedError):
+                    pass  # claim_interface below reports the real problem
             usb.util.claim_interface(self._dev, 0)
         except Exception as e:
             self._lock.release()
@@ -339,7 +354,8 @@ class TcpTransport(Transport):
             self._lock.release()
 
 
-def open_transport(host: str | None = None, serial: str | None = None) -> Transport:
+def open_transport(host: str | None = None, serial: str | None = None,
+                   lock_timeout: float = 10.0) -> Transport:
     """Open the supply. Precedence: a host argument (LAN), a serial argument
     (USB), $SPD3303X_HOST (LAN, "addr" or "addr:port"), $SPD3303X_SERIAL (USB),
     then the only SPD3000-series supply on USB."""
@@ -348,8 +364,8 @@ def open_transport(host: str | None = None, serial: str | None = None) -> Transp
         serial = None if host else (os.environ.get("SPD3303X_SERIAL") or None)
     if host:
         h, port = parse_host(host)
-        return TcpTransport(h, port)
-    return UsbTransport(serial)
+        return TcpTransport(h, port, lock_timeout=lock_timeout)
+    return UsbTransport(serial, lock_timeout=lock_timeout)
 
 
 def parse_host(host: str) -> tuple[str, int]:

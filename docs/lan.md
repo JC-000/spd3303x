@@ -21,13 +21,15 @@ lease.
 
 ## Settings over USB
 
-Change the LAN settings over USB with `spd3303x raw`. Each takes effect at once,
-with no restart, and `spd3303x lan` shows the result.
+Change the LAN settings over USB with `spd3303x lan` (or the MCP tool
+`spd_lan_config`). They take effect at once, with no restart, and are read back
+to confirm. Changing them over LAN is refused, since it would cut the
+connection making the change.
 
 On a network with DHCP:
 
 ```sh
-spd3303x raw "DHCP ON"
+spd3303x lan --dhcp on
 spd3303x lan            # wait for an address; a DHCP reservation keeps it stable
 ```
 
@@ -35,13 +37,10 @@ On a direct cable to a computer, there is no DHCP. Use a link-local address in
 the range the computer gives itself (169.254.0.0/16):
 
 ```sh
-spd3303x raw "DHCP OFF"
-spd3303x raw "IP 169.254.100.10"
-spd3303x raw "MASK 255.255.0.0"
-spd3303x raw "GATE 0.0.0.0"
+spd3303x lan --dhcp off --ip 169.254.100.10 --mask 255.255.0.0 --gateway 0.0.0.0
 ping 169.254.100.10
 SPD3303X_HOST=169.254.100.10 spd3303x idn
 ```
 
 Remember to switch DHCP back on before moving the supply to a network with a
-DHCP server.
+DHCP server. The supply keeps these settings through a power cycle.

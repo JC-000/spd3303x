@@ -40,7 +40,7 @@ def fake(monkeypatch):
     fake = FakeSupply()
     monkeypatch.setenv("SPD3303X_MAX_VOLTS", "5")
     monkeypatch.setenv("SPD3303X_MAX_AMPS", "0.5")
-    monkeypatch.setattr(srv, "connect", lambda limits=None: SPD3303X(fake, limits, settle_s=0, confirm_s=0.2))
+    monkeypatch.setattr(srv, "connect", lambda limits=None, **_: SPD3303X(fake, limits, settle_s=0, confirm_s=0.2))
     srv._clear_overrides()
     yield fake
     srv._clear_overrides()

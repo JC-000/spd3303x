@@ -14,9 +14,11 @@ that has no cap of its own:
 claude mcp add spd3303x -s user \
   -e SPD3303X_SERIAL=<serial from `spd3303x devices`> \
   -e SPD3303X_MAX_VOLTS=5 -e SPD3303X_MAX_AMPS=0.5 \
-  -- /path/to/spd3303x/.venv/bin/spd3303x-mcp
+  -- "$(command -v spd3303x-mcp)"
 ```
 
+`command -v spd3303x-mcp` finds the server after `uv tool install` (see the
+README). From a clone, use `/path/to/spd3303x/.venv/bin/spd3303x-mcp`.
 Use `SPD3303X_HOST=<address>` instead of `SPD3303X_SERIAL` to connect over LAN.
 Restart Claude Code (or run `/mcp`) to load the server.
 
@@ -28,11 +30,11 @@ server ahead of a user one with the same name, and keeps local settings in
 your own config, not in the project's repo:
 
 ```sh
-cd ~/Documents/rx7-tape-deck
+cd ~/projects/car-radio
 claude mcp add spd3303x -s local \
   -e SPD3303X_SERIAL=<serial> \
   -e SPD3303X_MAX_VOLTS=14.4 -e SPD3303X_MAX_AMPS=3 \
-  -- /path/to/spd3303x/.venv/bin/spd3303x-mcp
+  -- "$(command -v spd3303x-mcp)"
 ```
 
 Add `-e SPD3303X_MAX_OCP=3.3` (or per channel, `SPD3303X_CH1_MAX_OCP`) to
@@ -43,13 +45,14 @@ Anything above the cap needs your approval at the time; see
 run from the project's directory, shows which server applies. Expect a warning
 about the name collision: the two entries differ on purpose.
 
-Claude Desktop (`claude_desktop_config.json`), then quit and reopen the app:
+Claude Desktop (`claude_desktop_config.json`, with the full path that
+`command -v spd3303x-mcp` prints), then quit and reopen the app:
 
 ```json
 {
   "mcpServers": {
     "spd3303x": {
-      "command": "/path/to/spd3303x/.venv/bin/spd3303x-mcp",
+      "command": "/Users/you/.local/bin/spd3303x-mcp",
       "env": { "SPD3303X_MAX_VOLTS": "5", "SPD3303X_MAX_AMPS": "0.5" }
     }
   }
@@ -69,14 +72,14 @@ error goes to stderr, which the client shows as a failed server.
 | `spd_measure` | `channel` 1-2, `count` 1-600, `interval_s` 0-60, `include_readings` | Mean/min/max/stdev of volts, amps and watts. Blocks for at most 300 s and releases the supply between spaced readings | read-only |
 | `spd_lan_status` | none | IP, mask, gateway, DHCP | read-only |
 | `spd_timer_get` | `channel` 1-2 | The five timer steps (volts, amps, seconds) and whether the timer is off, running or paused | read-only |
-| `spd_ocp` | `channel` 1-2, `amps` 0.001-3.5 | Sets over-current protection, read back; 3.5 A turns it off. Above a required level while the output is on, asks you | not destructive |
+| `spd_ocp` | `channel` 1-2, `amps` 0.001-3.5 | Sets over-current protection, read back; 3.5 A turns it off. Above a required level while the output is on, asks you (in parallel mode CH1's must meet both channels' requirements) | not destructive |
 | `spd_timer_set` | `channel`, `step` 1-5, `volts`, `amps`, `seconds` 0-10000 | Stores one timer step, checked against the cap (above it asks you, for this store only) and read back | destructive |
 | `spd_timer` | `channel` 1-2, `on` | Starts the program (switches the output on; every step checked, above the cap asks you) or stops it | destructive |
 | `spd_display` | `channel` 1-2, `waveform`, `select` | The supply's own waveform graph on/off; which channel the knob acts on | not destructive |
 | `spd_lan_config` | `dhcp`, `ip`, `mask`, `gateway` | Changes LAN settings; over USB only | destructive |
-| `spd_set` | `channel` 1-2, `volts`, `amps` | Changes setpoints: validates both first (above the cap it asks you), applies a lowered current first, reads back | destructive |
+| `spd_set` | `channel` 1-2, `volts`, `amps` | Changes setpoints: validates both first (above the cap it asks you), applies a lowered current first, reads back. Per channel: in series mode the output gets twice `volts` | destructive |
 | `spd_output` | `channel` 1-3, `on`, `expect_volts`, `expect_amps` | Switches an output, after checking the limits (above the cap it asks you) and, if given, that the live setpoints are the expected ones; confirms it from the status register; sends OFF again if the switch-on cannot be confirmed; reports the setpoints in force | destructive |
-| `spd_ramp` | `channel` 1-2, `volts`, `amps`, `seconds` 1-60, `abort_amps`, `steps` | Soft start: switches on at 0 V and raises the voltage in steps, measuring each; stops and switches off on `abort_amps`, a sustained current limit or an OCP trip; returns the step log | destructive |
+| `spd_ramp` | `channel` 1-2, `volts`, `amps`, `seconds` 1-60, `abort_amps`, `steps` | Soft start: switches on at 0 V and raises the voltage in steps, measuring each; stops and switches off on `abort_amps`, a sustained current limit or an OCP trip; returns the step log. Refused while "Over current protect!" shows; stops if more than 10 s behind | destructive |
 | `spd_tracking` | `mode` | Independent / series / parallel; refused while CH1 or CH2 is on or a timer is paused; ends any approvals | destructive |
 | `spd_save` | `slot` 1-5 | Stores setpoints, OCP, timer steps and the mode in memory, overwriting the slot | destructive |
 | `spd_recall` | `slot` 1-5 | Loads setpoints, OCP, timer steps and the mode; refused while an output is on; warns about limits; a mode change ends approvals | destructive |
@@ -95,7 +98,9 @@ The server's instructions tell Claude to:
   limit, before switching it on, and pass those values as `expect_volts` /
   `expect_amps` so the switch-on is refused if the supply is set differently;
 - if the user declines an approval prompt, report what was refused and not
-  look for a way around it;
+  look for a way around it, and not use the CLI or the driver from a shell to
+  change setpoints or switch outputs (the CLI also refuses that under Claude
+  Code; see [safety.md](safety.md#caps-per-project-and-approving-more));
 - set the current limit no higher than the load needs, and change setpoints
   before switching on, not after;
 - treat milliamp-level current limits and readings as approximate;

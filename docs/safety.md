@@ -23,9 +23,14 @@ them in the environment of the CLI or the MCP server:
   CLI refuses to run, rather than run without the limit you meant to set.
 - In series or parallel mode CH2 copies CH1's setpoints. A CH1 setpoint must
   then satisfy **both** channels' limits.
-- A CH1 voltage limit below 32 V also bounds the combined series voltage
-  (CH1 + CH2). A CH1 current limit below 3.2 A also bounds the combined
-  parallel current.
+- The combined output uses both channels' terminals. So a voltage limit below
+  32 V on **either** channel also bounds the combined series voltage (CH1 +
+  CH2), and a current limit below 3.2 A on either channel bounds the combined
+  parallel current. With `SPD3303X_CH1_MAX_VOLTS=12`, series mode allows 6 V
+  per channel, 12 V across the output.
+- The status register names the tracking mode. If it ever reports a pattern
+  that is not one of the three modes, setpoint changes and switch-ons are
+  refused, since every check depends on the mode.
 - CH3's level comes from a front-panel switch (2.5 / 3.3 / 5 V) that cannot be
   read, so CH3 can only be allowed or refused as a whole.
 
@@ -46,13 +51,20 @@ answer. This covers:
 - **Decline**, or close the prompt, and nothing changes.
 - **Approve**, and the cap rises only as far as that request needs, for only the
   channels it named. A request that breaks several caps, such as volts and amps
-  together, is one prompt.
+  together, is one prompt. In series mode the prompt also says what the output
+  gets (twice the CH1 voltage), and the approval raises the combined limit to
+  exactly that.
 - **How long it lasts:** the approval holds while you work on the powered load.
   It ends:
   - once CH1 and CH2 have been on and are all off again. A call that switched
     something on counts, even if the output was off again by the time it
     returned, for example after an OCP trip or a short timer program;
-  - at `spd_all_off`, or a change of tracking mode;
+  - at `spd_all_off`, or a change of tracking mode. An approval belongs to
+    the mode it was given in: a series approval of 12 V per channel means
+    24 V across the output, and must not become 24 V on one channel. So the
+    server drops approvals whenever it sees another mode, however the mode
+    was changed (`spd_tracking`, a recall, the front panel, the CLI), and a
+    change made while a prompt is open means the request is asked again;
   - when the server restarts.
 
   An approval for an output that is never switched on lasts until one of those.
@@ -68,6 +80,17 @@ that answers this server's prompts, or the approval stops being yours.
 
 The CLI has no approval step, because you are the one typing. Its caps come from
 the same variables, so to go higher, set them for that command.
+
+**The CLI inside Claude Code.** The cap binds the MCP server, not a shell. If
+Claude ran `spd3303x set` or `spd3303x on` through its shell tool, the shell's
+limits would apply (often none), and you would not be asked. So when
+`CLAUDECODE` is set, as Claude Code sets it for the shells it runs, the CLI
+refuses every command that can power a load or raise a setting (`set`, `on`,
+`ramp`, `track`, `recall`, `timer set|on`, setting `ocp`, and `raw` lines that
+are not a single query). `raw` never sends a line break, which would make
+two commands. Reading and switching off still work. To run one of
+those yourself from Claude Code's `!` prompt, prefix it with `CLAUDECODE=`.
+This is a speed bump, not a lock: see [below](#what-this-does-not-protect-against).
 
 ## Checks on every change
 
@@ -122,9 +145,17 @@ the same variables, so to go higher, set them for that command.
     passes `abort_amps`, if the channel sits in its current limit at two steps
     in a row (in parallel mode, where the CC flags are unreliable, judged by
     the combined reading), or if the output goes off (an OCP trip).
-  - An error during the ramp, or Ctrl-C on the command line, switches the
-    output off. The MCP tool allows at most 60 s, so `spd_all_off`, which
-    waits up to 90 s for the supply, can always follow it.
+  - An error during the ramp, or Ctrl-C on the command line (including during
+    the switch-on itself), switches the output off.
+  - It is refused while "Over current protect!" is on the screen, when every
+    command takes ~2 s. It stops, and switches off, if it falls more than 10 s
+    behind its planned time. The MCP tool allows at most 60 s, so a ramp
+    normally ends within about 75 s, inside the 90 s `spd_all_off` waits for
+    the supply. A slow LAN reconnect or a wait for another program's lock
+    adds to that, and can make `spd_all_off` give up: then call it again.
+- **After switching on**, if reading the setpoints back for the reply fails,
+  the reply says the output is on (and was checked) rather than raising an
+  error that hides it.
 - **Switching off**: confirmed from the status register. If confirmation fails,
   the error says the state is unknown.
 - **All off** (`all_off`, `spd_all_off`, `spd3303x alloff`):
@@ -162,7 +193,10 @@ output is on (the MCP server asks you), and allowed with it off, so it can be
 put back as found. The setting survives a power cycle and so outlives the
 session that set it, which is why it is checked at every switch-on.
 
-In parallel mode only CH1's setting counts. It acts on CH1's reading, which
+In parallel mode only CH1's setting counts. Both channels' terminals carry the
+combined output there, so CH1's setting must meet the stricter of the CH1 and
+CH2 requirements, and raising it past that while the outputs are on asks you.
+It acts on CH1's reading, which
 there includes up to ~20 mA that never reaches the load (see
 [protocol-notes.md](protocol-notes.md#series-and-parallel-mode)), so it can
 trip that much early. That matters for milliamp loads only.
@@ -189,7 +223,10 @@ processed the write, so commands never queue up behind a slow one.
 Every connection, USB or LAN, takes one exclusive lock file
 (`$SPD3303X_LOCK_FILE`, default `/tmp/spd3303x.lock`). The CLI and the MCP
 server therefore never interleave commands, even when one uses USB and the
-other uses LAN. A process waits up to 10 s for the lock.
+other uses LAN. The CLI waits up to 10 s for the lock and MCP tools 20 s
+(`spd3303x alloff` and `spd_all_off` wait 90 s). `spd3303x measure` with an interval releases the
+supply between readings. A CLI soft start holds it for the whole ramp (up to
+600 s): stop it with Ctrl-C, which switches the output off.
 
 Within the MCP server, tool calls take an in-process lock with a 20 s timeout
 (`spd_all_off` waits up to 90 s rather than give up). `spd_measure` with a
@@ -211,6 +248,14 @@ if the first attempt fails.
   loads.
 - **`spd3303x raw`.** It sends any SCPI line unchecked. It is a CLI-only
   diagnostic, and the MCP server has no equivalent.
+- **An agent with a shell.** The cap and approvals bind the MCP server. An
+  agent that can run commands can also run Python against this driver, or
+  clear `CLAUDECODE` before the CLI, with whatever limits it likes. The MCP
+  server's instructions tell Claude not to work around a cap, and the CLI's
+  refusal makes doing so a deliberate act, but neither is enforcement. If you
+  need that, deny those commands in Claude Code's permission settings (for
+  example `Bash(spd3303x:*)` and `Bash(uv run spd3303x:*)` in a project's
+  `permissions.deny`), and keep the supply's own OCP set.
 - **The host.** These are host-side checks. If the computer or connection fails
   while an output is on, the output stays on. The supply has no remote
   watchdog.

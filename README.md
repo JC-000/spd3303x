@@ -6,8 +6,8 @@ for the **Siglent SPD3303X** programmable bench power supply, over **USB**
 to script the supply, or to let Claude read and drive it.
 
 - **USB without VISA.** It talks USBTMC through libusb, bundled by
-  `libusb-package`, so it works on macOS with nothing else installed. Other
-  MCP servers for this supply are LAN-only.
+  `libusb-package`, so it works on macOS with nothing else installed. The
+  other MCP servers for this supply that we know of are LAN-only.
 - **Checked changes.** The supply never acknowledges a command and silently
   ignores out-of-range values. So every setpoint is validated before it is sent
   and read back afterwards, and every CH1/CH2 output change is confirmed from
@@ -17,7 +17,9 @@ to script the supply, or to let Claude read and drive it.
   cover series and parallel mode, where CH2 follows CH1. Through the MCP
   server, anything above a project's cap prompts *you* for approval (MCP
   elicitation, which Claude cannot answer). An approval lasts until the
-  outputs are off. See [docs/safety.md](docs/safety.md).
+  outputs are off. Under Claude Code the CLI refuses commands that could go
+  around the cap. See [docs/safety.md](docs/safety.md), including what this
+  cannot enforce.
 - **Firmware quirks handled**, all found on real hardware:
   - Unknown queries get no reply at all.
   - Error replies end in an extra blank line over TCP.
@@ -37,25 +39,55 @@ to script the supply, or to let Claude read and drive it.
 
 Not affiliated with or endorsed by Siglent.
 
+> **This software switches real power.** Its limits and checks run on the
+> computer, not in the supply: they cannot stop someone turning the knobs,
+> and they are no substitute for a fuse or for checking what is wired to an
+> output. The supply's own over-current protection is the cutoff that works
+> even if the computer fails. Read [docs/safety.md](docs/safety.md) before
+> you connect anything you care about. Provided as is, without warranty
+> (see [LICENSE](LICENSE)).
+
 ## Requirements
 
 - A Siglent SPD3303X. Tested with firmware 1.01.01.03.12R2 V6.3. The
   SPD3303X-E and SPD3303C use the same command set but have not been tried.
 - Python 3.11+ and [uv](https://docs.astral.sh/uv/) (or pip).
-- macOS, where it is tested. Linux should work if your user can open USB device
-  `f4ec:1430` (a udev rule), but has not been tried.
+- macOS, where it is tested. Linux should work but has not been tried; see
+  below. Windows is not supported (the lock uses `fcntl`); WSL has not been tried.
 
 ## Install
+
+As commands on your `PATH` (`spd3303x` and `spd3303x-mcp`, in `~/.local/bin`):
+
+```sh
+uv tool install 'siglent-spd3303x[mcp] @ git+https://github.com/JC-000/spd3303x'
+spd3303x devices            # lists supplies on USB without opening them
+spd3303x status
+```
+
+Or from a clone, to work on it:
 
 ```sh
 git clone https://github.com/JC-000/spd3303x.git
 cd spd3303x
 uv sync --all-extras        # or: pip install -e '.[mcp]'
-uv run spd3303x devices     # lists supplies on USB without opening them
 uv run spd3303x status
 ```
 
 The `mcp` extra is only needed for the MCP server.
+
+### Linux
+
+Your user needs access to the USB device `f4ec:1430`. A udev rule such as
+`/etc/udev/rules.d/70-spd3303x.rules` gives it to whoever is logged in:
+
+```
+SUBSYSTEM=="usb", ATTR{idVendor}=="f4ec", ATTR{idProduct}=="1430", TAG+="uaccess"
+```
+
+Then run `sudo udevadm control --reload` and replug the supply. The kernel's
+`usbtmc` driver claims the supply too. The driver detaches it when opening the
+supply, and it comes back when you replug. Reports of how this goes are welcome.
 
 ## Connecting
 
@@ -99,11 +131,13 @@ armed at or below 1.5 A.
 ```sh
 # global default: a low cap for projects that have none
 claude mcp add spd3303x -s user -e SPD3303X_MAX_VOLTS=5 -e SPD3303X_MAX_AMPS=0.5 \
-  -- /path/to/spd3303x/.venv/bin/spd3303x-mcp
+  -- "$(command -v spd3303x-mcp)"
 # a project's own cap, run from the project's directory
 claude mcp add spd3303x -s local -e SPD3303X_MAX_VOLTS=14.4 -e SPD3303X_MAX_AMPS=3 \
-  -- /path/to/spd3303x/.venv/bin/spd3303x-mcp
+  -- "$(command -v spd3303x-mcp)"
 ```
+
+From a clone, the server is `/path/to/spd3303x/.venv/bin/spd3303x-mcp`.
 
 Nineteen tools cover status, measurement, setpoints, outputs, soft start, tracking mode,
 over-current protection, timer programs, memories, the front-panel display,
@@ -150,6 +184,11 @@ with connect() as psu:                     # same precedence and limits as the C
 hardware needed. The tests ignore your `SPD3303X_*` environment and use a
 private lock file.
 
+Hardware behaviour in [docs/protocol-notes.md](docs/protocol-notes.md) was
+measured on one SPD3303X. Results from other units, firmware versions, the
+SPD3303X-E or Linux are welcome as issues: include the output of
+`spd3303x idn` and what you saw.
+
 ## License
 
-MIT
+[MIT](LICENSE)

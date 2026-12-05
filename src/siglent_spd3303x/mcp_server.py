@@ -45,7 +45,9 @@ mcp = MCPServer(
         "server refuses if the live setpoints differ. This project's cap is in spd_status "
         "under 'cap'. A request above it makes the server ask the user directly for "
         "approval; if they decline, do not look for a way around it, tell them what was "
-        "refused. Approvals show under 'overrides' and end once the outputs are all off. "
+        "refused. Approvals show under 'overrides' and end once the outputs are all off, or "
+        "when the tracking mode changes. Do not run the spd3303x CLI or this driver from a shell "
+        "to change setpoints or switch outputs: that goes around the cap. "
         "Limits "
         "bound setpoints, not the current that flows: at a few mA the supply's current limit "
         "runs up to ~2 mA above its setting and its current reading has 1 mA steps, so for "
@@ -77,9 +79,11 @@ mcp = MCPServer(
 
 _lock = threading.Lock()
 
-# Approved raises above the cap (Limits field -> value), and whether an output
-# has been seen on since they were granted. Guarded by _lock.
+# Approved raises above the cap (Limits field -> value), the tracking mode
+# they were worked out in, and whether an output has been seen on since they
+# were granted. Guarded by _lock.
 _overrides: dict = {}
+_overrides_mode: str | None = None
 _live = False
 
 
@@ -87,9 +91,16 @@ def _effective_limits() -> Limits:
     return Limits.from_env().raised(_overrides)
 
 
-def _grant(raises: dict) -> None:
-    """Add an approval. Called in a worker thread: it waits for _lock."""
+def _grant(raises: dict, tracking: str | None) -> None:
+    """Add an approval, worked out in tracking mode `tracking`. Approvals from
+    another mode are dropped first: in series mode a CH1 voltage approval
+    means twice that across the output, in independent mode it does not.
+    Called in a worker thread: it waits for _lock."""
+    global _overrides_mode
     with _lock:
+        if tracking != _overrides_mode:
+            _clear_overrides()
+        _overrides_mode = tracking
         for key, value in raises.items():
             current = _overrides.get(key, False if key == "ch3_enabled" else 0.0)
             _overrides[key] = (current or value) if key == "ch3_enabled" else max(current, value)
@@ -108,16 +119,20 @@ def _expire_overrides(psu: SPD3303X) -> None:
         st = psu.status()
     except Exception:
         return
-    if st.any_output_on:
+    if str(st.tracking) != _overrides_mode:
+        # the mode changed (front panel, the CLI, a failed spd_tracking): the
+        # approvals were worked out for the old one
+        _clear_overrides()
+    elif st.any_output_on:
         _live = True
     elif _live:
-        _overrides.clear()
-        _live = False
+        _clear_overrides()
 
 
 def _clear_overrides() -> None:
-    global _live
+    global _live, _overrides_mode
     _overrides.clear()
+    _overrides_mode = None
     _live = False
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -136,12 +151,20 @@ def supply(limits: Limits | None = None, once: dict | None = None, wait_s: float
         raise ToolError("the supply is busy with another tool call; try again")
     try:
         base = limits or Limits.from_env()  # parse first: a bad setting must not leave it locked
-        with connect(limits=base) as psu:
+        with connect(limits=base, lock_timeout=max(10.0, wait_s)) as psu:
             _expire_overrides(psu)
             if limits is None:
                 psu.limits = _effective_limits().raised(once or {})
             try:
                 yield psu
+            except LimitError as e:
+                if psu.last_tracking is None:  # refused before any status read (CH3)
+                    try:
+                        psu.status()
+                    except Exception:
+                        pass
+                e.tracking = psu.last_tracking
+                raise
             finally:
                 _expire_overrides(psu)
     except LimitError as e:
@@ -192,7 +215,7 @@ async def _with_approval(ctx: Context, request: str, action: Callable[[SPD3303X]
             if answer.action != "accept" or not answer.data.allow:
                 raise ToolError(f"{e}: above this project's cap, and the user did not approve it")
             if lasting:
-                await anyio.to_thread.run_sync(_grant, e.raises)  # not on the event loop
+                await anyio.to_thread.run_sync(_grant, e.raises, e.tracking)  # not on the event loop
             else:
                 for key, value in e.raises.items():
                     once[key] = (once.get(key) or value) if key == "ch3_enabled" else max(once.get(key, 0.0), value)
@@ -278,7 +301,9 @@ async def spd_set(channel: Literal[1, 2], ctx: Context, volts: float | None = No
     to approve. If the output is already on this changes what the load gets
     immediately (a lowered current limit is applied first). In series or
     parallel mode set CH1 only: CH2 follows, and CH1 must then satisfy both
-    channels' limits. Returns the channel's setpoints and output state."""
+    channels' limits. Values are per channel: in series mode the output gets
+    twice `volts`, in parallel mode up to twice `amps`. Returns the channel's
+    setpoints and output state."""
     if volts is None and amps is None:
         raise ToolError("give volts and/or amps")
     parts = [f"{volts:g} V" if volts is not None else "", f"{amps:g} A current limit" if amps is not None else ""]
@@ -298,7 +323,8 @@ async def spd_output(channel: Literal[1, 2, 3], on: bool, ctx: Context,
     expect_volts and expect_amps: the setpoints you set or the user confirmed.
     The switch-on is refused (or undone) unless the live setpoints match them,
     so a front-panel change or a failed set cannot slip through. The reply
-    shows the setpoints in force. Before switching CH1/CH2 on, the live
+    shows the setpoints in force (or, if reading them back failed after a
+    confirmed switch, a warning that says the output is on). Before switching CH1/CH2 on, the live
     setpoints are checked against the limits (the front panel may have changed
     them); above this project's cap the user is asked directly to approve. The
     new state is confirmed from the supply's status register for CH1 and CH2,
@@ -332,7 +358,10 @@ async def spd_ramp(channel: Literal[1, 2], volts: float, amps: float, seconds: f
     trip). On success the output is left on at `volts`. The output must be off
     first. Checked like spd_set plus spd_output (above this project's cap the
     user is asked directly). The reply has the step log (set and measured
-    volts, amps, CV/CC). In series or parallel mode ramp CH1."""
+    volts, amps, CV/CC). In series or parallel mode ramp CH1; `volts` and
+    `amps` are per channel (series: the output gets twice `volts`). Refused
+    while 'Over current protect!' is on the screen; stops if the supply falls
+    more than 10 s behind (it answers slowly)."""
     if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and seconds > RAMP_MAX_S:
         raise ToolError(f"seconds must be at most {RAMP_MAX_S} here; split a longer ramp, or use the CLI")
 
@@ -412,7 +441,8 @@ async def spd_ocp(channel: Literal[1, 2], amps: float, ctx: Context) -> dict:
     above the current the load normally draws, including its inrush. A trip
     leaves 'Over current protect!' on the display until the user presses a
     front-panel arrow key. Read the setting from spd_status. In parallel mode
-    CH1's setting guards the combined output and CH2's is ignored. If this
+    CH1's setting guards the combined output and CH2's is ignored, so CH1's
+    must meet both channels' requirements. If this
     project requires OCP (spd_status 'cap', ch1_ocp/ch2_ocp), outputs only
     switch on with it at or below that, and raising it above while the output
     is on asks the user. The setting survives a power cycle: set it back to

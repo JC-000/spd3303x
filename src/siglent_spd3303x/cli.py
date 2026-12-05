@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import time
 
 from .firmware import FirmwareCheckError, compare, fetch_page
 from .supply import Limits, SupplyError, connect, summarize
@@ -23,6 +25,26 @@ def _is_query(line: str) -> bool:
     """SCPI queries have '?' in the header: '*IDN?', 'MEAS:VOLT? CH1'."""
     header = line.strip().split(None, 1)[0] if line.strip() else ""
     return header.endswith("?")
+
+
+def _agent_refusal(args) -> str | None:
+    """Inside Claude Code (which sets CLAUDECODE in the shells it runs), refuse
+    commands that can power a load or raise a setpoint. The MCP server's cap
+    and the user's approvals bind Claude; this CLI, run by Claude from a shell,
+    would go around both with whatever limits that shell happens to have. A
+    speed bump, not a lock: see docs/safety.md."""
+    if not os.environ.get("CLAUDECODE"):
+        return None
+    powers = (args.cmd in ("set", "on", "ramp", "track", "recall")
+              or (args.cmd == "timer" and args.timer_cmd in ("set", "on"))
+              or (args.cmd == "ocp" and args.amps is not None)
+              or (args.cmd == "raw" and (not _is_query(args.line) or ";" in args.line)))
+    if not powers:
+        return None
+    return ("refused: this looks like Claude Code running the CLI (CLAUDECODE is set). Commands that "
+            "can power a load go through the spd3303x MCP tools, where the project's cap and the "
+            "user's approvals apply. Reading (status, measure, idn) and switching off work here. "
+            "A person can run this command from their own terminal.")
 
 
 def _print(obj) -> None:
@@ -94,6 +116,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("line")
 
     args = ap.parse_args(argv)
+    if args.cmd == "raw" and ("\n" in args.line or "\r" in args.line):
+        print("error: raw sends one SCPI line: no line breaks", file=sys.stderr)
+        return 1
+    refusal = _agent_refusal(args)
+    if refusal:
+        print(f"error: {refusal}", file=sys.stderr)
+        return 1
     try:
         if args.cmd == "devices":
             devs = list_usb()
@@ -109,9 +138,20 @@ def main(argv: list[str] | None = None) -> int:
             field = " ".join(x for x in (ident["firmware"], ident["hardware"]) if x)
             _print(compare(ident["model"], field, fetch_page()))
             return 0
+        if args.cmd == "measure" and args.interval and args.count > 1:
+            # release the supply between spaced readings, so a long series does
+            # not lock out other programs (such as the MCP server's all-off)
+            readings = []
+            for i in range(args.count):
+                if i:
+                    time.sleep(args.interval)
+                with connect(args.host, args.serial) as psu:
+                    readings.append(psu.measure(args.channel))
+            _print(summarize(readings))
+            return 0
         # Switching off never depends on the limit settings.
         limits = Limits() if args.cmd == "alloff" else None
-        with connect(args.host, args.serial, limits) as psu:
+        with connect(args.host, args.serial, limits, lock_timeout=90.0 if args.cmd == "alloff" else 10.0) as psu:
             if args.cmd == "idn":
                 _print(psu.idn())
             elif args.cmd == "status":
@@ -138,13 +178,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not result["completed"]:
                     return 1
             elif args.cmd == "measure":
-                import time
-
-                readings = []
-                for i in range(args.count):
-                    if i and args.interval:
-                        time.sleep(args.interval)
-                    readings.append(psu.measure(args.channel))
+                readings = [psu.measure(args.channel) for _ in range(args.count)]
                 if args.count == 1:
                     r = readings[0]
                     print(f"CH{args.channel}: {r.volts:.3f} V  {r.amps:.3f} A  {r.watts:.3f} W")
