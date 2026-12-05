@@ -23,6 +23,7 @@ class FakeSupply(Transport):
         self.sent: list[str] = []
         self._reply: str | None = None
         self.ignore_output = False
+        self.errors: list[str] = []
 
     def stat(self) -> int:
         bits = {0: 0b01, 1: 0b11, 2: 0b10}[self.track] << 2
@@ -37,8 +38,13 @@ class FakeSupply(Transport):
                 if self.track and ch == 1:
                     self.sp[2][kind == "CURR"] = v
         elif m := re.fullmatch(r"OUTP CH([123]),(ON|OFF)", line):
-            if not self.ignore_output:
-                self.out[int(m[1])] = m[2] == "ON"
+            ch, on = int(m[1]), m[2] == "ON"
+            if self.track and ch == 2:
+                self.errors.append("-108,Parameter not allowed,")
+            elif not self.ignore_output:
+                self.out[ch] = on
+                if self.track and ch == 1:
+                    self.out[2] = on
         elif m := re.fullmatch(r"OUTP:TRACK ([012])", line):
             self.track = int(m[1])
         elif m := re.fullmatch(r"(CH[12]):(VOLT|CURR)\?", line):
@@ -205,3 +211,16 @@ def test_limits_from_env(monkeypatch):
     monkeypatch.setenv("SPD3303X_MAX_VOLTS", "abc")
     with pytest.raises(SupplyError):
         Limits.from_env()
+
+
+def test_coupled_outputs(fake):
+    p = psu(fake)
+    p.set_tracking("series")
+    p.set_voltage(1, 1.5)
+    with pytest.raises(SupplyError, match="cannot be switched on its own"):
+        p.output(2, True)
+    r = p.output(1, True)
+    assert fake.out[1] and fake.out[2] and "together" in r["note"]
+    p.all_off()
+    assert not fake.out[1] and not fake.out[2]
+    assert "OUTP CH2,OFF" not in fake.sent and not fake.errors

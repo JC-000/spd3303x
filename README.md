@@ -139,10 +139,21 @@ Observed on an SPD3303X, firmware 1.01.01.03.12R2 V6.3, over USB:
   ([EEVblog](https://www.eevblog.com/forum/testgear/spd3303x-e-scpi-interface-issues/)),
   so the driver still waits 100 ms after each write.
 - `IP?` returns `0.0.0.0` with DHCP on when there is no Ethernet link or lease.
-- Status bits 0/1 (CV/CC), 4/5 (CH1/CH2 output) and 6/7 (timer) follow the
-  programming guide. Output switching and CC detection have not yet been checked
-  on hardware with a load, and the LAN transport has not been checked against
-  a supply.
+- `SYST:STAT?` bit 4 / bit 5 track the CH1 / CH2 output, and the change shows up
+  within about 0.1 s of `OUTP`. Toggling CH1 twenty times with no delay between
+  commands never missed a change over USB.
+- Bit 0 / bit 1 flag CC on CH1 / CH2: with a 0 A current limit and nothing
+  connected, CH1 reports CC. Not yet checked under a real load.
+- In **series and parallel** mode, `OUTP CH1,...` switches both outputs, and
+  `OUTP CH2,...` is refused with `-108,Parameter not allowed` and does nothing.
+  The driver refuses CH2 in those modes and confirms both. CH2's setpoints
+  follow CH1's. In parallel mode CH2 reports CC whenever it is on.
+- **CH3** changes nothing in `SYST:STAT?` and has no query, so its state cannot be
+  read back.
+- `*RCL 1` and `*RCL 5` log no error but left the setpoints unchanged in two
+  tries; whether those slots were empty is unknown. `*SAV` has not been tried,
+  since it overwrites a slot. The LAN transport has not been checked against a
+  supply.
 
 ## Prior work
 

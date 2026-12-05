@@ -121,7 +121,8 @@ def spd_output(channel: Literal[1, 2, 3], on: bool) -> dict:
     """Switch an output on or off. Before switching CH1/CH2 on, the live
     setpoints are checked against the limits (the front panel may have changed
     them). The new state is confirmed from the supply's status register for CH1
-    and CH2; CH3 has no remote status, so it is sent unconfirmed."""
+    and CH2; CH3 has no remote status, so it is sent unconfirmed. In series or
+    parallel mode CH1 switches both channels and CH2 is refused."""
     with supply() as psu:
         return psu.output(channel, on)
 

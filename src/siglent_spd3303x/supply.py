@@ -235,6 +235,9 @@ class SPD3303X:
                 "volts": r.volts, "amps": r.amps, "watts": r.watts,
                 "timer": cs.timer,
             }
+        if st.tracking in ("series", "parallel"):
+            out["note"] = (f"{st.tracking} mode: CH2 follows CH1's setpoints and output switch; "
+                           "CH2's CV/CC flag is not meaningful")
         out["channels"]["CH3"] = {"output": None, "note": "CH3 state and level (2.5/3.3/5 V, "
                                   "front-panel switch) cannot be read remotely"}
         out["limits"] = self.limits.to_dict()
@@ -295,14 +298,15 @@ class SPD3303X:
                 raise LimitError(f"parallel current limit would be {total:g} A, above the limit of "
                                  f"{self.limits.parallel_amps():g} A")
 
-    def _await_output(self, ch: int, on: bool) -> Status:
+    def _await_output(self, chans: tuple[int, ...], on: bool) -> Status:
         deadline = time.monotonic() + self.confirm_s
         while True:
             st = self.status()
-            if st.channel(ch).output == on:
+            if all(st.channel(c).output == on for c in chans):
                 return st
             if time.monotonic() > deadline:
-                raise SupplyError(f"CH{ch} output still reads {'off' if on else 'on'} "
+                names = "/".join(f"CH{c}" for c in chans)
+                raise SupplyError(f"{names} output still reads {'off' if on else 'on'} "
                                   f"{self.confirm_s:g} s after switching it {'on' if on else 'off'}")
             time.sleep(0.1)
 
@@ -316,24 +320,35 @@ class SPD3303X:
             self.write(f"OUTP CH3,{'ON' if on else 'OFF'}")
             return {"channel": "CH3", "output": on, "confirmed": False,
                     "note": "CH3 has no remote status; its level is the front-panel 2.5/3.3/5 V switch"}
+        st = self.status()
+        coupled = st.tracking in ("series", "parallel")
+        if ch == 2 and coupled:
+            # verified: OUTP CH2,... logs -108 and does nothing while coupled
+            raise SupplyError(f"the supply is in {st.tracking} mode: CH1's output switches both "
+                              "channels, CH2 cannot be switched on its own")
         if on:
-            self._check_live_setpoints(ch, self.status())
+            self._check_live_setpoints(ch, st)
         self.write(f"OUTP CH{ch},{'ON' if on else 'OFF'}")
-        st = self._await_output(ch, on)
-        return {"channel": f"CH{ch}", "output": on, "confirmed": True, "status": st.to_dict()}
+        st = self._await_output((1, 2) if coupled else (ch,), on)
+        return {"channel": f"CH{ch}", "output": on, "confirmed": True,
+                **({"note": f"{st.tracking} mode: CH1 and CH2 switch together"} if coupled else {}),
+                "status": st.to_dict()}
 
     def all_off(self) -> dict:
         """Switch every output off; CH1/CH2 are confirmed, CH3 is sent blind.
         Every command is sent even if an earlier one fails."""
         problems = []
-        for ch in (1, 2, 3):
+        try:
+            coupled = self.status().tracking in ("series", "parallel")
+        except Exception:
+            coupled = False  # unknown: send everything
+        for ch in (1, 3) if coupled else (1, 2, 3):  # CH2 is refused (-108) while coupled
             try:
                 self.write(f"OUTP CH{ch},OFF")
             except Exception as e:  # keep going: the others must still go off
                 problems.append(f"CH{ch}: {e}")
         try:
-            st = self._await_output(1, False)
-            st = self._await_output(2, False)
+            st = self._await_output((1, 2), False)
         except SupplyError as e:
             problems.append(str(e))
             st = self.status()
