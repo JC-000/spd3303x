@@ -13,8 +13,11 @@ to script the supply, or to let Claude read and drive it.
   and read back afterwards, and every CH1/CH2 output change is confirmed from
   the status register. A switch-on that cannot be confirmed is switched off
   again.
-- **Software limits** per channel, which also cover series and parallel mode,
-  where CH2 follows CH1. See [docs/safety.md](docs/safety.md).
+- **Caps per project, raised only by you.** Software limits per channel also
+  cover series and parallel mode, where CH2 follows CH1. Through the MCP
+  server, anything above a project's cap prompts *you* for approval (MCP
+  elicitation, which Claude cannot answer). An approval lasts until the
+  outputs are off. See [docs/safety.md](docs/safety.md).
 - **Firmware quirks handled**, all found on real hardware:
   - Unknown queries get no reply at all.
   - Error replies end in an extra blank line over TCP.
@@ -78,14 +81,19 @@ Limits come from the environment, for example
 ## MCP server
 
 ```sh
-claude mcp add spd3303x -s user -e SPD3303X_MAX_VOLTS=12 -e SPD3303X_MAX_AMPS=1 \
+# global default: a low cap for projects that have none
+claude mcp add spd3303x -s user -e SPD3303X_MAX_VOLTS=5 -e SPD3303X_MAX_AMPS=0.5 \
+  -- /path/to/spd3303x/.venv/bin/spd3303x-mcp
+# a project's own cap, run from the project's directory
+claude mcp add spd3303x -s local -e SPD3303X_MAX_VOLTS=14.4 -e SPD3303X_MAX_AMPS=3 \
   -- /path/to/spd3303x/.venv/bin/spd3303x-mcp
 ```
 
 Eleven tools cover status, measurement, setpoints, outputs, tracking mode,
 memories, LAN status and the error queue. Tools that can power a load are
-marked destructive. [docs/mcp-tools.md](docs/mcp-tools.md) has the full
-reference, the Claude Desktop setup and an example session.
+marked destructive, and going above the cap asks you first.
+[docs/mcp-tools.md](docs/mcp-tools.md) has the full reference, the Claude
+Desktop setup and an example session.
 
 ## Using it from Python
 
@@ -101,8 +109,8 @@ with connect() as psu:                     # same precedence and limits as the C
 
 ## Documentation
 
-- [docs/safety.md](docs/safety.md): limits, the checks on every change, and
-  what they cannot protect against.
+- [docs/safety.md](docs/safety.md): limits, caps and approvals, the checks on
+  every change, and what they cannot protect against.
 - [docs/mcp-tools.md](docs/mcp-tools.md): MCP setup and the tool reference.
 - [docs/protocol-notes.md](docs/protocol-notes.md): how the hardware actually
   behaves, including low-current accuracy.

@@ -15,6 +15,8 @@ outputs, handoff links) belong in `CLAUDE.local.md`, which is not committed.
   or CH3 on, or change a setpoint while an output is on, unless the user has
   said in this session what is connected (or that nothing is) and asked for it.
   Changing setpoints with the outputs off and reading anything are always fine.
+- A declined over-cap approval is the user's answer. Do not work around it
+  (other channel, series mode, `spd3303x raw`, environment changes).
 - Leave the supply as you found it: outputs off, independent mode, and the
   setpoints you found (read them with `uv run spd3303x status` first).
 - Go through the driver (it holds /tmp/spd3303x.lock across USB and LAN), not

@@ -28,6 +28,35 @@ them in the environment of the CLI or the MCP server:
 - CH3's level comes from a front-panel switch (2.5 / 3.3 / 5 V) that cannot be
   read, so CH3 can only be allowed or refused as a whole.
 
+## Caps per project, and approving more
+
+With the MCP server, the limits above act as a **cap** for the project Claude is
+working in. Give each project its own (see [mcp-tools.md](mcp-tools.md#caps-per-project)),
+with a low default for projects that have none.
+
+If a request goes over the cap, the server asks **you** before doing anything,
+through MCP elicitation: Claude Code shows a prompt that Claude itself cannot
+answer. This covers a setpoint above the cap, a switch-on whose setpoints are
+above it, and CH3 when it is disabled.
+- **Decline**, or close the prompt, and nothing changes.
+- **Approve**, and the cap rises only as far as that request needs, for only the
+  channels it named. A request that breaks several caps, such as volts and amps
+  together, is one prompt.
+- **How long it lasts:** the approval holds while you work on the powered load.
+  It ends once CH1 and CH2 have been on and are all off again, or at
+  `spd_all_off`, or when the server restarts. An approval for an output that is
+  never switched on lasts until the restart.
+- **Where to see it:** `spd_status` shows `cap` (this project's settings) and
+  `overrides` (approvals in force).
+- **No prompt, no change:** a client that cannot show the prompt gets a refusal.
+  The hardware maximums are never offered.
+
+Claude Code hooks can answer elicitation prompts automatically. Do not add one
+that answers this server's prompts, or the approval stops being yours.
+
+The CLI has no approval step, because you are the one typing. Its caps come from
+the same variables, so to go higher, set them for that command.
+
 ## Checks on every change
 
 - **Setpoints** (`set_channel`, `spd_set`, `spd3303x set`):

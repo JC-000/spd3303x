@@ -12,7 +12,7 @@ import os
 import statistics
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Literal
+from typing import Callable, Literal
 
 from .transport import NoReply, Transport
 
@@ -38,7 +38,16 @@ class SupplyError(Exception):
 
 
 class LimitError(SupplyError):
-    """A request would exceed the configured or hardware limits."""
+    """A request would exceed the configured or hardware limits.
+
+    `raises` is set when only a configured limit is in the way: the Limits
+    fields, and the values, that would permit the request (see Limits.raised).
+    It is None for requests no limit change could allow (hardware maximum,
+    negative or non-finite values)."""
+
+    def __init__(self, message: str, raises: dict | None = None):
+        super().__init__(message)
+        self.raises = raises
 
 
 def _env_float(name: str) -> float | None:
@@ -118,6 +127,59 @@ class Limits:
     def to_dict(self) -> dict:
         return asdict(self)
 
+    def raised(self, raises: dict) -> "Limits":
+        """A copy with the given fields raised (never lowered), clamped to the
+        hardware maximums. Used for approved overrides."""
+        hw = {"ch1_volts": HW_MAX_VOLTS, "ch2_volts": HW_MAX_VOLTS, "ch1_amps": HW_MAX_AMPS, "ch2_amps": HW_MAX_AMPS}
+        out = Limits(**asdict(self))
+        for key, value in raises.items():
+            if key == "ch3_enabled":
+                out.ch3_enabled = out.ch3_enabled or bool(value)
+            elif key in hw:
+                setattr(out, key, min(hw[key], max(getattr(out, key), float(value))))
+            else:
+                raise ValueError(f"unknown limit {key!r}")
+        return out
+
+
+class _Violations:
+    """Collects the configured limits a request breaks, so that one LimitError
+    (and one approval question) covers all of them. A hard failure, one no limit
+    change could allow, is raised at once."""
+
+    def __init__(self):
+        self.messages: list[str] = []
+        self.raises: dict = {}
+
+    def check(self, fn: "Callable[[], float]") -> float | None:
+        try:
+            return fn()
+        except LimitError as e:
+            if e.raises is None:
+                raise
+            self.add(str(e), e.raises)
+            return None
+
+    def add(self, message: str, raises: dict) -> None:
+        self.messages.append(message)
+        for k, v in raises.items():
+            self.raises[k] = (self.raises.get(k) or v) if k == "ch3_enabled" else max(self.raises.get(k, 0.0), v)
+
+    def done(self) -> None:
+        if self.messages:
+            raise LimitError("; ".join(self.messages), self.raises)
+
+
+def _setpoint_raises(ch: int, quantity: str, value: float, tracking: str) -> dict:
+    """The Limits fields that would let `value` be set on `ch` (quantity is
+    'volts' or 'amps'). Coupled modes copy CH1 to CH2, and the series voltage /
+    parallel current total is bounded by the CH1 limit (see Limits)."""
+    if tracking not in ("series", "parallel"):
+        return {f"ch{ch}_{quantity}": value}
+    hw = HW_MAX_VOLTS if quantity == "volts" else HW_MAX_AMPS
+    combined = (tracking, quantity) in (("series", "volts"), ("parallel", "amps"))
+    return {f"ch1_{quantity}": min(hw, 2 * value) if combined else value, f"ch2_{quantity}": value}
+
 
 @dataclass
 class ChannelStatus:
@@ -166,7 +228,8 @@ class Reading:
     watts: float
 
 
-def _check_value(name: str, value: float, hw_max: float, limit: float, unit: str) -> float:
+def _check_value(name: str, value: float, hw_max: float, limit: float, unit: str,
+                 raises: "Callable[[float], dict] | None" = None) -> float:
     """Validate a setpoint and return it rounded to the supply's 1 mV / 1 mA
     grid. The rounded value is what gets sent, so that is what is checked."""
     if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
@@ -177,7 +240,8 @@ def _check_value(name: str, value: float, hw_max: float, limit: float, unit: str
     if v > hw_max + 1e-9:
         raise LimitError(f"{name} {v:g} {unit} is above the supply's {hw_max:g} {unit} maximum")
     if v > limit + 1e-9:
-        raise LimitError(f"{name} {v:g} {unit} is above the limit of {limit:g} {unit}")
+        raise LimitError(f"{name} {v:g} {unit} is above the limit of {limit:g} {unit}",
+                         raises(v) if raises else None)
     return v
 
 
@@ -300,10 +364,16 @@ class SPD3303X:
         st = self._tracking_guard(ch)
         v_lim, a_lim = self._setpoint_limits(ch, st.tracking)
         changes = []
+        over = _Violations()
         if volts is not None:
-            changes.append(("VOLT", "voltage", "V", _check_value(f"CH{ch} voltage", volts, HW_MAX_VOLTS, v_lim, "V")))
+            v = over.check(lambda: _check_value(f"CH{ch} voltage", volts, HW_MAX_VOLTS, v_lim, "V",
+                                                lambda x: _setpoint_raises(ch, "volts", x, st.tracking)))
+            changes.append(("VOLT", "voltage", "V", v))
         if amps is not None:
-            changes.append(("CURR", "current", "A", _check_value(f"CH{ch} current", amps, HW_MAX_AMPS, a_lim, "A")))
+            a = over.check(lambda: _check_value(f"CH{ch} current", amps, HW_MAX_AMPS, a_lim, "A",
+                                                lambda x: _setpoint_raises(ch, "amps", x, st.tracking)))
+            changes.append(("CURR", "current", "A", a))
+        over.done()
         if len(changes) == 2 and changes[1][3] < self.setpoints(ch)[1]:
             changes.reverse()
         done: list[str] = []
@@ -333,19 +403,23 @@ class SPD3303X:
         what is actually set before switching an output on."""
         chans = (1, 2) if st.tracking in ("series", "parallel") else (ch,)
         sp = {c: self.setpoints(c) for c in chans}
+        over = _Violations()
         for c, (v, a) in sp.items():
-            _check_value(f"CH{c} voltage setpoint", v, HW_MAX_VOLTS, self.limits.volts(c), "V")
-            _check_value(f"CH{c} current setpoint", a, HW_MAX_AMPS, self.limits.amps(c), "A")
+            over.check(lambda c=c, v=v: _check_value(f"CH{c} voltage setpoint", v, HW_MAX_VOLTS,
+                                                     self.limits.volts(c), "V", lambda x: {f"ch{c}_volts": x}))
+            over.check(lambda c=c, a=a: _check_value(f"CH{c} current setpoint", a, HW_MAX_AMPS,
+                                                     self.limits.amps(c), "A", lambda x: {f"ch{c}_amps": x}))
         if st.tracking == "series":
             total = sp[1][0] + sp[2][0]
             if total > self.limits.series_volts() + 1e-9:
-                raise LimitError(f"series output would be {total:g} V, above the limit of "
-                                 f"{self.limits.series_volts():g} V")
+                over.add(f"series output would be {total:g} V, above the limit of "
+                         f"{self.limits.series_volts():g} V", {"ch1_volts": min(HW_MAX_VOLTS, total)})
         if st.tracking == "parallel":
             total = sp[1][1] + sp[2][1]
             if total > self.limits.parallel_amps() + 1e-9:
-                raise LimitError(f"parallel current limit would be {total:g} A, above the limit of "
-                                 f"{self.limits.parallel_amps():g} A")
+                over.add(f"parallel current limit would be {total:g} A, above the limit of "
+                         f"{self.limits.parallel_amps():g} A", {"ch1_amps": min(HW_MAX_AMPS, total)})
+        over.done()
 
     def _await_output(self, chans: tuple[int, ...], on: bool) -> Status:
         deadline = time.monotonic() + self.confirm_s
@@ -365,7 +439,7 @@ class SPD3303X:
         _channel(ch, (1, 2, 3))
         if ch == 3:
             if on and not self.limits.ch3_enabled:
-                raise LimitError("CH3 is disabled by SPD3303X_CH3_ENABLED=0")
+                raise LimitError("CH3 is disabled by SPD3303X_CH3_ENABLED=0", {"ch3_enabled": True})
             self.write(f"OUTP CH3,{'ON' if on else 'OFF'}")
             return {"channel": "CH3", "output": on, "confirmed": False,
                     "note": "CH3 has no remote status; its level is the front-panel 2.5/3.3/5 V switch"}
