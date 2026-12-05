@@ -164,14 +164,19 @@ Unless a note says otherwise, the observations below were made over USB.
   the reference. The current reading has 1 mA resolution and read 5 mA at
   5.07 mA and 11 mA at 10.13 mA in CV. In **CC with a 5 mA limit the supply
   actually delivered 6.8 mA** (13.42 V across the load) while reporting 5.0 mA:
-  the limit sat about 1.8 mA high, and the readback did not show it. At a few
-  mA, treat the current limit and current reading as approximate.
+  the limit sat about 1.8 mA high, and the readback did not show it. CH2 with a
+  2 kΩ load behaved the same (13.41 V, about 6.7 mA, read as 5.0 mA, at a 5 mA
+  limit; its CV reading was about 1 mA high). At a few mA, treat the current
+  limit and current reading as approximate.
+- Under load in **parallel** mode, CH1 reports the combined current and CH2
+  reads 0 A. In series mode each channel reads its own.
 - In **series and parallel** mode, `OUTP CH1,...` switches both outputs, and
   `OUTP CH2,...` is refused with `-108,Parameter not allowed` and does nothing.
   The driver refuses CH2 in those modes and confirms both. CH2's setpoints
   follow CH1's. In parallel mode CH2 reports CC whenever it is on.
 - **CH3** changes nothing in `SYST:STAT?` and has no query, so its state cannot be
-  read back.
+  read back. `OUTP CH3,ON` / `OFF` do switch it: the front-panel CH3 indicator
+  follows them.
 - `*RCL 1` and `*RCL 5` log no error but left the setpoints unchanged in two
   tries; whether those slots were empty is unknown. `*SAV` has not been tried,
   since it overwrites a slot.
