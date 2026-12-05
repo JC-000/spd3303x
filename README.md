@@ -119,7 +119,9 @@ spd3303x raw 'SYST:STAT?'          # one SCPI line (CLI only, no checks)
 
 ## Protocol notes
 
-Observed on an SPD3303X, firmware 1.01.01.03.12R2 V6.3, over USB:
+Observed on an SPD3303X, firmware 1.01.01.03.12R2 V6.3:
+
+Unless a note says otherwise, the observations below were made over USB.
 
 - USB: VID `f4ec`, PID `1430`, product "SPD3000", one USBTMC-488 interface
   (FE/03/01), with only the bulk endpoints and no interrupt endpoint. String descriptors are padded with spaces
@@ -139,6 +141,19 @@ Observed on an SPD3303X, firmware 1.01.01.03.12R2 V6.3, over USB:
   ([EEVblog](https://www.eevblog.com/forum/testgear/spd3303x-e-scpi-interface-issues/)),
   so the driver still waits 100 ms after each write.
 - `IP?` returns `0.0.0.0` with DHCP on when there is no Ethernet link or lease.
+- The **LAN port only links at 10 Mb/s** (10baseT full duplex). It gets no link
+  at all on switch ports that cannot run at 10 Mb/s, as many 2.5G/10G ports and
+  some managed switches cannot, even when forced to 100 Mb/s. A computer's
+  Ethernet port or an older 10/100 switch works. For a direct cable with no
+  DHCP server, give it a link-local address over USB
+  (`spd3303x raw "DHCP OFF"`, `raw "IP 169.254.100.10"`, `raw "MASK 255.255.0.0"`);
+  the change applies at once, with no restart needed.
+- Over **LAN** (raw socket, port 5025) the behaviour matches USB: several hundred
+  queries a second, no missed output changes when toggling without a delay.
+  An error-queue entry quotes the offending command *with its newline*
+  (`-113,Undefined header,X\n\n`). Over USB that disappears into one message,
+  but over TCP the extra empty line would be read as the next reply, so the
+  TCP reader skips blank lines.
 - `SYST:STAT?` bit 4 / bit 5 track the CH1 / CH2 output, and the change shows up
   within about 0.1 s of `OUTP`. Toggling CH1 twenty times with no delay between
   commands never missed a change over USB.
@@ -152,8 +167,7 @@ Observed on an SPD3303X, firmware 1.01.01.03.12R2 V6.3, over USB:
   read back.
 - `*RCL 1` and `*RCL 5` log no error but left the setpoints unchanged in two
   tries; whether those slots were empty is unknown. `*SAV` has not been tried,
-  since it overwrites a slot. The LAN transport has not been checked against a
-  supply.
+  since it overwrites a slot.
 
 ## Prior work
 

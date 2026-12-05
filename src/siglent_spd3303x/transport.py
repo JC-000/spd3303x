@@ -236,19 +236,25 @@ class TcpTransport(Transport):
             raise TransportError(f"LAN write failed: {e}") from e
 
     def read(self, timeout: float | None = None) -> str:
+        # Skip blank lines: an error-queue entry quotes the offending command with
+        # its newline ("-113,Undefined header,X\n\n"), and that empty line would
+        # otherwise be taken as the reply to the next query.
         self._sock.settimeout(timeout or self.timeout)
-        while b"\n" not in self._buf:
-            try:
-                chunk = self._sock.recv(4096)
-            except TimeoutError as e:
-                raise NoReply("no reply from the supply") from e
-            except OSError as e:
-                raise TransportError(f"LAN read failed: {e}") from e
-            if not chunk:
-                raise TransportError("the supply closed the connection")
-            self._buf += chunk
-        line, self._buf = self._buf.split(b"\n", 1)
-        return line.decode("ascii", errors="replace").strip()
+        while True:
+            while b"\n" not in self._buf:
+                try:
+                    chunk = self._sock.recv(4096)
+                except TimeoutError as e:
+                    raise NoReply("no reply from the supply") from e
+                except OSError as e:
+                    raise TransportError(f"LAN read failed: {e}") from e
+                if not chunk:
+                    raise TransportError("the supply closed the connection")
+                self._buf += chunk
+            line, self._buf = self._buf.split(b"\n", 1)
+            text = line.decode("ascii", errors="replace").strip()
+            if text:
+                return text
 
     def close(self) -> None:
         try:
