@@ -300,3 +300,40 @@ def test_mcp_ocp_requirement_asks_user(mcp_fake, monkeypatch):
     with pytest.raises(srv.ToolError, match="did not approve"):
         asyncio.run(srv.spd_ocp(1, 2, Ctx(False)))
     assert mcp_fake.ocp[1] == 0.1
+
+
+# ---- memories ------------------------------------------------------------
+
+def test_recall_restores_ocp_and_mode_and_warns():
+    fake = LoadFake()
+    p = psu(fake, ch1_ocp=0.5)
+    p.set_tracking("series"); p.set_channel(1, 2, 0.1); p.set_ocp(1, 0.5)
+    p.save(4)
+    p.set_tracking("independent"); p.set_ocp(1, 3.5)
+    r = p.recall(4)
+    assert r["tracking"] == "series" and r["tracking_changed"] and r["ocp_amps"]["CH1"] == 0.5
+    assert "warning" not in r
+    p.set_tracking("independent"); p.save(5)  # CH1 OCP 0.5
+    p.set_ocp(1, 0.5); fake.ocp[1] = 2.0; p.save(3)
+    r = p.recall(3)
+    assert not r["tracking_changed"] and "above the 0.5 A this project requires" in r["warning"]
+
+
+def test_recall_of_empty_slot_changes_nothing():
+    fake = LoadFake()
+    p = psu(fake)
+    p.set_channel(1, 1, 0.01)
+    r = p.recall(2)
+    assert r["CH1"] == {"set_volts": 1.0, "set_amps": 0.01} and not r["tracking_changed"]
+
+
+def test_mcp_recall_mode_change_ends_approvals(mcp_fake):
+    p = SPD3303X(mcp_fake, Limits(), settle_s=0)
+    p.set_tracking("series"); p.save(4); p.set_tracking("independent")
+    asyncio.run(srv.spd_set(1, Ctx(True), volts=8))  # above the 5 V cap: approved
+    assert srv._overrides == {"ch1_volts": 8.0}
+    r = srv.spd_recall(4)  # series: 8 V on CH1 would be 16 V at the output
+    assert r["tracking"] == "series" and not srv._overrides and "cleared" in r["overrides"]
+    srv._overrides["ch1_volts"] = 8.0
+    p.set_tracking("series")
+    assert "overrides" not in srv.spd_recall(4)  # same mode: approvals stay

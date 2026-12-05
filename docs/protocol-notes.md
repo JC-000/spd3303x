@@ -222,9 +222,21 @@ supply's own voltage reading, good to a few mV, served as the reference:
 
 ## Memories
 
-`*RCL 1` and `*RCL 5` log no error, but left the setpoints unchanged in two tries.
-Whether those slots were empty is unknown. `*SAV` has not been tried, because it
-overwrites a stored slot.
+Verified with marker values (`*SAV n`, everything changed, `*RCL n`):
+
+| A slot holds | A slot does not hold |
+|---|---|
+| CH1 and CH2 setpoints | Output states: a slot saved with CH1 on recalls with it off |
+| CH1 and CH2 OCP settings | Waveform display |
+| Timer steps | Selected channel |
+| Tracking mode (series recalled from independent) | |
+
+- All five slots were empty on this unit: recalling an empty slot changes
+  nothing and logs no error.
+- `*SAV 0`, `*SAV 6`, `*RCL 0` and `*RCL 6` log no error either. The driver
+  only sends 1-5.
+- Because a recall can change the tracking mode, the MCP server ends approvals
+  when it does, as `spd_tracking` does.
 
 ## LAN
 

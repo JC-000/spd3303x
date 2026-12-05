@@ -1,5 +1,6 @@
 """Driver tests against a simulated supply (no hardware)."""
 
+import copy
 import math
 import re
 import time
@@ -33,6 +34,7 @@ class FakeSupply(Transport):
         self.trip_on_switch_on = False
         self.ocp_message = False
         self.cc_flag = {1: False, 2: False}
+        self.mem: dict = {}
         self.lan = {"IP": "169.254.100.10", "MASK": "255.255.0.0", "GATE": "0.0.0.0", "DHCP": False}
 
     def stat(self) -> int:
@@ -73,6 +75,16 @@ class FakeSupply(Transport):
             if on:
                 first = next(s for s in self.steps[ch] if s[2] > 0)
                 self.sp[ch] = [first[0], first[1]]
+        elif m := re.fullmatch(r"\*(SAV|RCL) (\d+)", line):
+            # verified: a slot holds setpoints, OCP, timer steps and the tracking
+            # mode, not outputs; an empty slot or one outside 1-5 does nothing
+            n = int(m[2])
+            if m[1] == "SAV" and 1 <= n <= 5:
+                self.mem[n] = {k: copy.deepcopy(getattr(self, k))
+                               for k in ("sp", "ocp", "steps", "track")}
+            elif m[1] == "RCL" and n in self.mem:
+                for k, v in copy.deepcopy(self.mem[n]).items():
+                    setattr(self, k, v)
         elif line == "*OPC?":
             if self.ocp_message and self.sent[-2:-1] and not self.sent[-2].endswith("?"):
                 time.sleep(0.1)  # stands in for the ~2 s each write takes under the message

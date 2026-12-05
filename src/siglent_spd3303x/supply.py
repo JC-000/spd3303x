@@ -712,12 +712,16 @@ class SPD3303X:
         self.write(f"*SAV {slot}")
 
     def recall(self, slot: int) -> dict:
-        """Load setpoints and mode from memory 1-5 (refused while CH1/CH2 is on).
-        If the recall itself switches an output on, everything is switched off
-        again, but only after the ~0.2 s it takes to notice."""
+        """Load a memory 1-5 (refused while CH1/CH2 is on). Verified: a slot
+        holds both channels' setpoints, OCP settings, timer steps and the
+        tracking mode, but not output states, the waveform display or the
+        selected channel; recalling an empty slot changes nothing. If the
+        recall itself switches an output on, everything is switched off again,
+        but only after the ~0.2 s it takes to notice."""
         if slot not in range(1, 6):
             raise SupplyError("memory slot must be 1-5")
-        if self.status().any_output_on:
+        before = self.status()
+        if before.any_output_on:
             raise SupplyError("switch CH1 and CH2 off before recalling a memory: it changes the setpoints")
         self.write(f"*RCL {slot}")
         time.sleep(0.2)
@@ -732,7 +736,15 @@ class SPD3303X:
                 self._check_live_setpoints(c, st)
             except LimitError as e:
                 problems.append(str(e))
-        result = {"slot": slot, "tracking": st.tracking, **sp}
+        ocp = {f"CH{c}": self.ocp(c) for c in (1, 2)}
+        for c in (1,) if st.tracking in ("series", "parallel") else (1, 2):
+            need = self.limits.ocp(c)
+            if need is not None and ocp[f"CH{c}"] > need + 1e-9:
+                problems.append(f"CH{c} over-current protection is {ocp[f'CH{c}']:g} A, above the "
+                                f"{need:g} A this project requires")
+        result = {"slot": slot, "tracking": st.tracking, "tracking_changed": st.tracking != before.tracking,
+                  **sp, "ocp_amps": ocp,
+                  "note": "the recall also restored the slot's timer steps (see timer_get)"}
         if problems:
             result["warning"] = ("recalled setpoints break the limits (" + "; ".join(problems)
                                  + "); switching on will be refused until they are lowered")

@@ -136,10 +136,13 @@ the same variables, so to go higher, set them for that command.
   program is paused. CH2 cannot be switched or
   set on its own in those modes (the supply refuses it). The driver says so,
   and confirms both outputs when CH1 is switched.
-- **Recall**: refused while CH1 or CH2 is on. If the recall switches an output on
-  anyway, everything is switched off, about 0.2 s later. Recalled setpoints
-  that break the limits produce a warning, and switching on stays refused
-  until they are lowered.
+- **Recall**: refused while CH1 or CH2 is on. A slot holds setpoints, OCP
+  settings, timer steps and the tracking mode. If the recall switches an
+  output on anyway (it did not in tests), everything is switched off, about
+  0.2 s later. Recalled setpoints that break the limits, or an OCP setting
+  above a required level, produce a warning, and switching on stays refused
+  until they are fixed. Recalled timer steps are checked when the program
+  starts. A recall that changes the tracking mode ends MCP approvals.
 
 ## Over-current protection
 

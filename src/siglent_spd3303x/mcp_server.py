@@ -374,7 +374,8 @@ def spd_tracking(mode: Literal["independent", "series", "parallel"]) -> dict:
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True,
                                       openWorldHint=False))
 def spd_save(slot: Literal[1, 2, 3, 4, 5]) -> dict:
-    """Store the current setpoints and mode in memory slot 1-5, overwriting it."""
+    """Store both channels' setpoints, OCP settings, timer steps and the
+    tracking mode in memory slot 1-5, overwriting it (not output states)."""
     with supply() as psu:
         psu.save(slot)
         return {"saved": slot}
@@ -383,12 +384,18 @@ def spd_save(slot: Literal[1, 2, 3, 4, 5]) -> dict:
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True,
                                       openWorldHint=False))
 def spd_recall(slot: Literal[1, 2, 3, 4, 5]) -> dict:
-    """Load setpoints and tracking mode from memory slot 1-5, replacing the
-    current ones. Refused while CH1 or CH2 is on; if the recall switches an
+    """Load memory slot 1-5: both channels' setpoints, OCP settings, timer
+    steps and the tracking mode, replacing the current ones (an empty slot
+    changes nothing). Refused while CH1 or CH2 is on; if the recall switches an
     output on anyway, everything is switched off again. Returns the recalled
-    setpoints and warns if they break the limits."""
+    setpoints, OCP and mode, and warns if they break the limits. A change of
+    tracking mode ends any approvals, as spd_tracking does."""
     with supply() as psu:
-        return psu.recall(slot)
+        result = psu.recall(slot)
+    if result.get("tracking_changed"):
+        _clear_overrides()  # as spd_tracking does
+        result["overrides"] = "cleared (the tracking mode changed)"
+    return result
 
 
 @mcp.tool(annotations=SAFE_CHANGE)

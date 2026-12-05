@@ -78,8 +78,8 @@ error goes to stderr, which the client shows as a failed server.
 | `spd_output` | `channel` 1-3, `on`, `expect_volts`, `expect_amps` | Switches an output, after checking the limits (above the cap it asks you) and, if given, that the live setpoints are the expected ones; confirms it from the status register; sends OFF again if the switch-on cannot be confirmed; reports the setpoints in force | destructive |
 | `spd_ramp` | `channel` 1-2, `volts`, `amps`, `seconds` 1-60, `abort_amps`, `steps` | Soft start: switches on at 0 V and raises the voltage in steps, measuring each; stops and switches off on `abort_amps`, a sustained current limit or an OCP trip; returns the step log | destructive |
 | `spd_tracking` | `mode` | Independent / series / parallel; refused while CH1 or CH2 is on or a timer is paused; ends any approvals | destructive |
-| `spd_save` | `slot` 1-5 | Stores the setpoints in memory, overwriting the slot | destructive |
-| `spd_recall` | `slot` 1-5 | Loads setpoints and mode; refused while an output is on; warns about limits | destructive |
+| `spd_save` | `slot` 1-5 | Stores setpoints, OCP, timer steps and the mode in memory, overwriting the slot | destructive |
+| `spd_recall` | `slot` 1-5 | Loads setpoints, OCP, timer steps and the mode; refused while an output is on; warns about limits; a mode change ends approvals | destructive |
 | `spd_all_off` | none | Switches CH1, CH2 and CH3 off; stops timer programs; confirms CH1 and CH2; ends any approvals | not destructive |
 | `spd_errors` | none | Drains the SCPI error queue | not destructive |
 
