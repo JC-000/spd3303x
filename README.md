@@ -157,8 +157,15 @@ Unless a note says otherwise, the observations below were made over USB.
 - `SYST:STAT?` bit 4 / bit 5 track the CH1 / CH2 output, and the change shows up
   within about 0.1 s of `OUTP`. Toggling CH1 twenty times with no delay between
   commands never missed a change over USB.
-- Bit 0 / bit 1 flag CC on CH1 / CH2: with a 0 A current limit and nothing
-  connected, CH1 reports CC. Not yet checked under a real load.
+- Bit 0 / bit 1 flag CC on CH1 / CH2: checked on CH1 with a resistive load,
+  where the flag set exactly when the load needed more than the current limit.
+- **Low-current accuracy:** this was checked on CH1 over LAN, with a load measured at
+  1973.4 Ω on an LCR meter, using the supply's voltage reading (good to a few mV) as
+  the reference. The current reading has 1 mA resolution and read 5 mA at
+  5.07 mA and 11 mA at 10.13 mA in CV. In **CC with a 5 mA limit the supply
+  actually delivered 6.8 mA** (13.42 V across the load) while reporting 5.0 mA:
+  the limit sat about 1.8 mA high, and the readback did not show it. At a few
+  mA, treat the current limit and current reading as approximate.
 - In **series and parallel** mode, `OUTP CH1,...` switches both outputs, and
   `OUTP CH2,...` is refused with `-108,Parameter not allowed` and does nothing.
   The driver refuses CH2 in those modes and confirms both. CH2's setpoints
