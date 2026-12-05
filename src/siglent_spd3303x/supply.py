@@ -576,9 +576,10 @@ class SPD3303X:
         if on:
             ocp = self.ocp(1 if coupled else ch)
             if ocp < set_a - 1e-9:
-                note["warning"] = (f"OCP {ocp:g} A is below the {set_a:g} A current limit: the surge "
-                                   "while capacitors in the load charge, which the current limit "
-                                   "allows, can trip it. A soft start (ramp) avoids the surge")
+                note["warning"] = (f"OCP {ocp:g} A is below the {set_a:g} A current limit: at "
+                                   "switch-on the supply's own output capacitance (~1 mF) and any "
+                                   "in the load charge at the current limit, which can trip it. "
+                                   "A soft start (ramp) avoids the surge")
         return {"channel": f"CH{ch}", "output": on, "confirmed": True, "set_volts": set_v,
                 "set_amps": set_a, **note, "status": st.to_dict()}
 
@@ -762,7 +763,9 @@ class SPD3303X:
         a row (stop_on_cc), or if the output goes off (an OCP trip). In parallel
         mode the CC flags are set whenever the outputs are on, so there "in
         current limit" means the combined current read 95% of twice the limit
-        or more. The target
+        or more; there CH1's reading also includes up to ~20 mA that never
+        reaches the load, so very small limits can stop a parallel ramp early.
+        The target
         is checked against the limits before anything changes, and switching on
         goes through output() with all its checks. Returns the step log; on
         success the output is left on at `volts`."""

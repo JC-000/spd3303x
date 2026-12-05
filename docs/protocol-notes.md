@@ -101,12 +101,38 @@ Returns hex, for example `0x4`. Every bit below has been checked on the hardware
   shows CC whenever it is on. CH1's CC flag is not reliable there either: it
   read CC at 5 mA under a 20 mA limit right after switching on at 10 V, and CV
   during a slow ramp. In series mode each channel reads its own values.
-- With 2 kΩ on CH1 and 2 kΩ on CH2, CH1 read about 2 mA per volt in parallel
-  mode (5 mA at 2.5 V, 16 mA at 7.5 V). That is twice what the two resistors
-  in parallel (1 kΩ) would draw, and four times one alone. It is unresolved
-  whether the reading is doubled or more current really flows; a meter in
-  series with the load would settle it. Over-current protection acts on this
-  reading (see below).
+- **CH2's terminals carry the parallel output**: they read the same voltage
+  as CH1's. Anything wired to CH2 is powered in parallel mode.
+- **In parallel mode CH1's current reading includes current that never
+  reaches the load.** Steady state, 100 mA limit, readings 2 s after
+  switching on:
+
+  | Load | Mode | 5 V | 10 V | 20 V | 30 V |
+  |---|---|---|---|---|---|
+  | none | independent | | | 1 mA | |
+  | none | parallel | 5 mA | 11 mA | 20 mA | 20 mA |
+  | 1973 Ω on CH1 (10.1 mA at 20 V) | independent | | | 11 mA | |
+  | 1973 Ω on CH1 | parallel | | | 25 mA | |
+
+  The extra is not a fixed offset (20 mA unloaded, 15 mA with 10 mA flowing at
+  20 V). CH2 always flags CC in parallel mode, so the channels probably trade
+  current internally. Over-current protection acts on this reading, so in
+  parallel mode it can trip up to ~20 mA before the load draws its setting.
+  Negligible for amp-level loads; for milliamp loads use independent mode.
+
+## Output capacitance
+
+The outputs charge their own capacitance at the current limit when they switch
+on. With only a 2 kΩ resistor on CH1 and a 20 mA limit, CH1 stayed in CC
+for 1.2 s while rising to 20 V, which works out at roughly 1 mF. In parallel
+mode both channels' capacitance is on the output and the rise was slower
+still (11.7 V after 3.5 s at a 20 mA limit). So:
+- at switch-on the current runs at the limit until the voltage is reached,
+  even with no capacitors in the load, and an OCP setting below the current
+  limit can trip on it;
+- readings taken in that window show the charging current, not the load's.
+  Earlier parallel-mode readings of "2 mA per volt" were this plus the
+  internal current above.
 
 ## Over-current protection (undocumented)
 
@@ -122,9 +148,10 @@ Returns hex, for example `0x4`. Every bit below has been checked on the hardware
   to trip. Treat OCP settings of a few mA as approximate, like the readings.
 - **Parallel mode:** CH1's setting guards the combined output and CH2's is
   ignored (CH2 at 2 mA with 5 mA flowing did not trip). It acts on CH1's
-  combined reading: during a ramp with CH1 at 20 mA, the output went off as the
-  reading passed 16 mA at 7.5 V, at the next step (10 V, ~21 mA read). An
-  earlier guess that the switch-on surge caused parallel-mode trips was wrong.
+  reading, which in parallel mode includes up to ~20 mA that never reaches
+  the load (see [Series and parallel mode](#series-and-parallel-mode)). The
+  parallel-mode trips at a 20 mA setting came from that plus the output
+  capacitance charging, not from the load.
 - Right after a trip the status register shows the output off with its CC bit
   still set (`0x5` for CH1). In independent mode any OFF command clears that
   bit. After a parallel-mode trip both CC bits stayed set (`0xb`, then `0x7`

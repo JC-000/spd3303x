@@ -161,14 +161,15 @@ output is on (the MCP server asks you), and allowed with it off, so it can be
 put back as found. The setting survives a power cycle and so outlives the
 session that set it, which is why it is checked at every switch-on.
 
-In parallel mode only CH1's setting counts. It acts on CH1's combined current
-reading, which with resistive loads read about twice what Ohm's law predicts
-(see [protocol-notes.md](protocol-notes.md#series-and-parallel-mode)): check
-with a meter before relying on a tight parallel-mode setting.
+In parallel mode only CH1's setting counts. It acts on CH1's reading, which
+there includes up to ~20 mA that never reaches the load (see
+[protocol-notes.md](protocol-notes.md#series-and-parallel-mode)), so it can
+trip that much early. That matters for milliamp loads only.
 
-A setting below the current limit can trip on the surge as a load's
-capacitors charge at switch-on. `spd_output` warns when OCP is below the
-current limit; a soft start avoids the surge.
+At every switch-on the output charges its own capacitance (roughly 1 mF) and
+any in the load at the current limit, so a setting below the current limit
+can trip with nothing but a resistor connected. `spd_output` warns when OCP
+is below the current limit; a soft start avoids the surge.
 
 After a trip the screen shows "Over current protect!" until someone presses
 **one front-panel arrow key**. Other keys can switch outputs on. Nothing remote
