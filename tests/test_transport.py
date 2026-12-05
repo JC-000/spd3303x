@@ -3,7 +3,10 @@
 import socket
 import threading
 
-from siglent_spd3303x.transport import TcpTransport
+import pytest
+
+from siglent_spd3303x.cli import _is_query
+from siglent_spd3303x.transport import TcpTransport, TransportError, parse_host
 
 
 def serve(replies: dict[bytes, bytes]):
@@ -34,3 +37,22 @@ def test_error_reply_double_newline_does_not_desync():
         assert t.query("*IDN?") == "Siglent,SPD3303X,X,1"
     finally:
         t.close()
+
+
+@pytest.mark.parametrize("host,expected", [
+    ("10.0.0.5", ("10.0.0.5", 5025)), ("10.0.0.5:5024", ("10.0.0.5", 5024)),
+    ("[::1]", ("::1", 5025)), ("[fe80::1]:5025", ("fe80::1", 5025)), ("::1", ("::1", 5025)),
+])
+def test_parse_host(host, expected):
+    assert parse_host(host) == expected
+
+
+@pytest.mark.parametrize("host", ["10.0.0.5:abc", "10.0.0.5:0", ":5025", "[::1]:99999"])
+def test_parse_host_rejects(host):
+    with pytest.raises(TransportError):
+        parse_host(host)
+
+
+def test_raw_query_detection():
+    assert _is_query("*IDN?") and _is_query("MEAS:VOLT? CH1") and _is_query("  SYST:ERR?  ")
+    assert not _is_query("CH1:VOLT 5") and not _is_query("")

@@ -100,7 +100,7 @@ def test_set_and_readback(fake):
     p = psu(fake)
     assert p.set_voltage(1, 3.3) == 3.3
     assert p.set_current(1, 0.25) == 0.25
-    assert fake.sent[-2] == "CH1:CURR 0.250"
+    assert "CH1:CURR 0.250" in fake.sent
 
 
 @pytest.mark.parametrize("value", [-1, 33, math.nan, math.inf])
@@ -113,7 +113,7 @@ def test_rejects_bad_values_without_sending(fake, value):
 def test_configured_limit(fake):
     p = psu(fake, ch1_volts=5.0)
     p.set_voltage(1, 5.0)
-    with pytest.raises(LimitError, match="configured limit of 5"):
+    with pytest.raises(LimitError, match="limit of 5"):
         p.set_voltage(1, 5.1)
     p.set_voltage(2, 12)  # CH2 unaffected
 
@@ -224,3 +224,117 @@ def test_coupled_outputs(fake):
     p.all_off()
     assert not fake.out[1] and not fake.out[2]
     assert "OUTP CH2,OFF" not in fake.sent and not fake.errors
+
+
+# ---- regressions from the adversarial review --------------------------------
+
+def test_coupled_setpoints_respect_ch2_limits(fake):
+    p = psu(fake, ch2_volts=5.0, ch2_amps=0.1)
+    p.set_tracking("series")
+    with pytest.raises(LimitError):
+        p.set_voltage(1, 20)  # CH2 would copy 20 V
+    p.set_tracking("independent")
+    p.set_tracking("parallel")
+    with pytest.raises(LimitError):
+        p.set_current(1, 3.0)  # CH2 would copy 3 A
+    assert fake.sp[2] == [0.0, 0.0]
+
+
+def test_set_channel_validates_both_before_sending(fake):
+    p = psu(fake, ch1_amps=1.0)
+    with pytest.raises(LimitError):
+        p.set_channel(1, volts=12, amps=2)
+    assert not any(x.startswith("CH1:VOLT ") for x in fake.sent)
+
+
+def test_set_channel_lowers_current_first(fake):
+    p = psu(fake)
+    fake.sp[1] = [3.3, 3.0]
+    p.set_channel(1, volts=12, amps=0.05)
+    writes = [x for x in fake.sent if x.startswith("CH1:") and not x.endswith("?")]
+    assert writes == ["CH1:CURR 0.050", "CH1:VOLT 12.000"]
+
+
+def test_failed_on_is_rolled_back(fake):
+    p = psu(fake)
+    real_write = fake.write
+
+    def write(line):
+        real_write(line)
+        if line == "SYST:STAT?" and fake.out[1]:
+            fake._reply = None  # status goes silent once the output is on
+    fake.write = write
+    with pytest.raises(SupplyError, match="OFF has been sent"):
+        p.output(1, True)
+    assert not fake.out[1]
+
+
+def test_front_panel_change_during_on_is_caught(fake):
+    p = psu(fake, ch1_volts=5.0)
+    fake.sp[1] = [3.0, 0.1]
+    real_write = fake.write
+
+    def write(line):
+        real_write(line)
+        if line == "OUTP CH1,ON":
+            fake.sp[1][0] = 12.0  # someone turns the knob
+    fake.write = write
+    with pytest.raises(SupplyError):
+        p.output(1, True)
+    assert not fake.out[1]
+
+
+def test_limit_checked_after_rounding(fake):
+    p = psu(fake, ch1_volts=1.2346)
+    with pytest.raises(LimitError):
+        p.set_voltage(1, 1.2346)  # would be sent as 1.235
+    assert p.set_voltage(1, 1.2344) == 1.234
+
+
+def test_all_off_reports_unconfirmed(fake):
+    fake.out[1] = True
+    p = psu(fake)
+    real_write = fake.write
+
+    def write(line):
+        real_write(line)
+        if line == "SYST:STAT?":
+            fake._reply = None
+    fake.write = write
+    with pytest.raises(SupplyError, match="OFF was sent"):
+        p.all_off()
+
+
+def test_recall_warns_on_series_total(fake):
+    p = psu(fake, ch1_volts=10.0)
+    real_write = fake.write
+
+    def write(line):
+        real_write(line)
+        if line == "*RCL 2":
+            fake.track, fake.sp[1], fake.sp[2] = 1, [6.0, 0.1], [6.0, 0.1]
+    fake.write = write
+    assert "warning" in p.recall(2)
+
+
+@pytest.mark.parametrize("value", ["disabled", "n", "0.0", "nope"])
+def test_ch3_enabled_is_strict(monkeypatch, value):
+    monkeypatch.setenv("SPD3303X_CH3_ENABLED", value)
+    with pytest.raises(SupplyError):
+        Limits.from_env()
+
+
+def test_misspelled_setting_is_refused(monkeypatch):
+    monkeypatch.setenv("SPD3303X_MAX_VOLT", "5")
+    with pytest.raises(SupplyError, match="unknown setting"):
+        Limits.from_env()
+
+
+def test_connect_parses_limits_before_opening(monkeypatch):
+    import siglent_spd3303x.transport as tr
+    from siglent_spd3303x.supply import connect
+
+    monkeypatch.setenv("SPD3303X_MAX_VOLTS", "12V")
+    monkeypatch.setattr(tr, "open_transport", lambda *a: pytest.fail("opened the supply"))
+    with pytest.raises(SupplyError):
+        connect()

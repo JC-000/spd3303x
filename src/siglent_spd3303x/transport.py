@@ -11,7 +11,6 @@ import fcntl
 import os
 import socket
 import struct
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,9 +69,14 @@ def list_usb() -> list[UsbDevice]:
 
 
 class _FileLock:
-    def __init__(self, name: str, timeout: float):
-        safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in name)
-        self.path = Path(tempfile.gettempdir()) / f"spd3303x-{safe}.lock"
+    """One lock for the supply, whichever transport reaches it, at a fixed
+    path ($SPD3303X_LOCK_FILE, default /tmp/spd3303x.lock) so that processes
+    with different temp directories still exclude each other. With several
+    supplies on one machine, give each a different SPD3303X_LOCK_FILE or accept
+    that they are used one at a time."""
+
+    def __init__(self, timeout: float):
+        self.path = Path(os.environ.get("SPD3303X_LOCK_FILE") or "/tmp/spd3303x.lock")
         self.timeout = timeout
         self._fd: int | None = None
 
@@ -145,7 +149,7 @@ class UsbTransport(Transport):
         self.serial = devs[0].serial
         self.name = f"usb:{self.serial}"
         self.timeout_ms = int(timeout * 1000)
-        self._lock = _FileLock(self.serial or "usb", lock_timeout)
+        self._lock = _FileLock(lock_timeout)
         self._lock.acquire()
         try:
             self._dev = usb.core.find(idVendor=SIGLENT_VID, idProduct=SPD3000_PID, backend=_backend(),
@@ -197,8 +201,20 @@ class UsbTransport(Transport):
             if len(raw) < _HEADER:
                 raise TransportError(f"short USBTMC reply ({len(raw)} bytes)")
             msg_id, btag, _inv, size, attr = struct.unpack("<BBBxIBxxx", raw[:_HEADER])
-            if msg_id != _REQUEST_DEV_DEP_MSG_IN or btag != tag:
-                raise TransportError(f"unexpected USBTMC reply (id {msg_id}, tag {btag}, wanted {tag})")
+            stale = 0
+            while msg_id != _REQUEST_DEV_DEP_MSG_IN or btag != tag:
+                # A late answer to an earlier request that timed out: drop it and
+                # read the answer to this one, so replies never shift by one.
+                stale += 1
+                if stale > 4:
+                    raise TransportError(f"USBTMC replies out of step (tag {btag}, wanted {tag})")
+                try:
+                    raw = bytes(self._dev.read(self._ep_in, 4096 + _HEADER + 64, timeout=timeout_ms))
+                except self._usb.USBError as e:
+                    raise NoReply("no reply from the supply") from e
+                if len(raw) < _HEADER:
+                    raise TransportError(f"short USBTMC reply ({len(raw)} bytes)")
+                msg_id, btag, _inv, size, attr = struct.unpack("<BBBxIBxxx", raw[:_HEADER])
             chunks.append(raw[_HEADER:_HEADER + size])
             if attr & 0x01:  # EOM
                 break
@@ -220,7 +236,7 @@ class TcpTransport(Transport):
     def __init__(self, host: str, port: int = SCPI_PORT, timeout: float = 3.0, lock_timeout: float = 10.0):
         self.name = f"tcp:{host}:{port}"
         self.timeout = timeout
-        self._lock = _FileLock(f"{host}_{port}", lock_timeout)
+        self._lock = _FileLock(lock_timeout)
         self._lock.acquire()
         try:
             self._sock = socket.create_connection((host, port), timeout=timeout)
@@ -245,6 +261,7 @@ class TcpTransport(Transport):
                 try:
                     chunk = self._sock.recv(4096)
                 except TimeoutError as e:
+                    self._buf = b""  # a partial line must not prefix the next reply
                     raise NoReply("no reply from the supply") from e
                 except OSError as e:
                     raise TransportError(f"LAN read failed: {e}") from e
@@ -271,6 +288,23 @@ def open_transport(host: str | None = None, serial: str | None = None) -> Transp
         host = os.environ.get("SPD3303X_HOST") or None
         serial = None if host else (os.environ.get("SPD3303X_SERIAL") or None)
     if host:
-        h, _, p = host.rpartition(":") if host.count(":") == 1 else (host, "", "")
-        return TcpTransport(h, int(p) if p else SCPI_PORT)
+        h, port = parse_host(host)
+        return TcpTransport(h, port)
     return UsbTransport(serial)
+
+
+def parse_host(host: str) -> tuple[str, int]:
+    """'addr', 'addr:port', '[v6addr]' or '[v6addr]:port' -> (addr, port)."""
+    h, port = host.strip(), ""
+    if h.startswith("["):
+        h, _, rest = h[1:].partition("]")
+        port = rest.removeprefix(":")
+    elif h.count(":") == 1:
+        h, port = h.split(":")
+    if not h:
+        raise TransportError(f"no address in {host!r}")
+    if not port:
+        return h, SCPI_PORT
+    if not port.isdigit() or not 0 < int(port) < 65536:
+        raise TransportError(f"bad port in {host!r}")
+    return h, int(port)

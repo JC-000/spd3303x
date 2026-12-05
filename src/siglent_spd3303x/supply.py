@@ -26,6 +26,13 @@ _TRACK_CODE = {"independent": 0, "series": 1, "parallel": 2}
 _TRACK_BITS = {0b01: "independent", 0b11: "series", 0b10: "parallel"}
 
 
+ENV_VARS = frozenset({
+    "SPD3303X_HOST", "SPD3303X_SERIAL", "SPD3303X_LOCK_FILE", "SPD3303X_CH3_ENABLED",
+    "SPD3303X_MAX_VOLTS", "SPD3303X_MAX_AMPS",
+    "SPD3303X_CH1_MAX_VOLTS", "SPD3303X_CH1_MAX_AMPS", "SPD3303X_CH2_MAX_VOLTS", "SPD3303X_CH2_MAX_AMPS",
+})
+
+
 class SupplyError(Exception):
     """The supply refused, ignored or could not confirm a request."""
 
@@ -51,10 +58,14 @@ def _env_float(name: str) -> float | None:
 class Limits:
     """Software limits on top of the 32 V / 3.2 A hardware maximums.
 
-    ch1/ch2 volts and amps bound the setpoints. When a CH1 volts limit is set
-    below 32 V it also bounds the combined CH1+CH2 voltage in series mode, and
-    a CH1 amps limit below 3.2 A bounds the combined current in parallel mode. ch3_enabled=False refuses to
-    switch CH3 on (its 2.5/3.3/5 V level is set by a front-panel switch)."""
+    ch1/ch2 volts and amps bound the setpoints. In series or parallel mode CH2
+    copies CH1, so CH1 setpoints must satisfy both channels' limits; a CH1 volts
+    limit below 32 V also bounds the combined series voltage, and a CH1 amps
+    limit below 3.2 A the combined parallel current. ch3_enabled=False refuses
+    to switch CH3 on (its 2.5/3.3/5 V level is set by a front-panel switch).
+
+    These bound setpoints, not what flows: at a few mA the supply's real
+    current limit was measured 1.8 mA above its setting."""
 
     ch1_volts: float = HW_MAX_VOLTS
     ch1_amps: float = HW_MAX_AMPS
@@ -71,7 +82,17 @@ class Limits:
                     return min(v, hw)
             return hw
 
-        ch3 = os.environ.get("SPD3303X_CH3_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+        unknown = sorted(k for k in os.environ if k.startswith("SPD3303X_") and k not in ENV_VARS)
+        if unknown:
+            raise SupplyError(f"unknown setting {', '.join('$' + k for k in unknown)}; "
+                              f"known: {', '.join(sorted(ENV_VARS))}")
+        raw = os.environ.get("SPD3303X_CH3_ENABLED", "1").strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            ch3 = True
+        elif raw in ("0", "false", "no", "off"):
+            ch3 = False
+        else:
+            raise SupplyError(f"$SPD3303X_CH3_ENABLED={raw!r}: use 1/0, true/false, yes/no or on/off")
         return cls(
             ch1_volts=pick("SPD3303X_CH1_MAX_VOLTS", "SPD3303X_MAX_VOLTS", hw=HW_MAX_VOLTS),
             ch1_amps=pick("SPD3303X_CH1_MAX_AMPS", "SPD3303X_MAX_AMPS", hw=HW_MAX_AMPS),
@@ -146,15 +167,18 @@ class Reading:
 
 
 def _check_value(name: str, value: float, hw_max: float, limit: float, unit: str) -> float:
+    """Validate a setpoint and return it rounded to the supply's 1 mV / 1 mA
+    grid. The rounded value is what gets sent, so that is what is checked."""
     if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
         raise LimitError(f"{name} must be a finite number")
-    if value < 0:
+    v = round(value, 3)
+    if v < 0:
         raise LimitError(f"{name} must be >= 0 {unit}")
-    if value > hw_max:
-        raise LimitError(f"{name} {value:g} {unit} is above the supply's {hw_max:g} {unit} maximum")
-    if value > limit + 1e-9:
-        raise LimitError(f"{name} {value:g} {unit} is above the configured limit of {limit:g} {unit}")
-    return round(value, 3)
+    if v > hw_max + 1e-9:
+        raise LimitError(f"{name} {v:g} {unit} is above the supply's {hw_max:g} {unit} maximum")
+    if v > limit + 1e-9:
+        raise LimitError(f"{name} {v:g} {unit} is above the limit of {limit:g} {unit}")
+    return v
 
 
 def _channel(ch: int, allowed: tuple[int, ...] = (1, 2)) -> int:
@@ -251,31 +275,56 @@ class SPD3303X:
             raise SupplyError(f"the supply is in {st.tracking} mode, where CH2 follows CH1: set CH1 instead")
         return st
 
-    def set_voltage(self, ch: int, volts: float) -> float:
+    def _setpoint_limits(self, ch: int, tracking: str) -> tuple[float, float]:
+        """(volts, amps) limits for a setpoint on `ch`. When coupled, CH2 copies
+        CH1, so a CH1 setpoint must satisfy both channels' limits, and the
+        combined series voltage / parallel current is split between them."""
+        if tracking not in ("series", "parallel"):
+            return self.limits.volts(ch), self.limits.amps(ch)
+        v = min(self.limits.ch1_volts, self.limits.ch2_volts)
+        a = min(self.limits.ch1_amps, self.limits.ch2_amps)
+        if tracking == "series":
+            v = min(v, self.limits.series_volts() / 2)
+        else:
+            a = min(a, self.limits.parallel_amps() / 2)
+        return v, a
+
+    def set_channel(self, ch: int, volts: float | None = None, amps: float | None = None) -> tuple[float, float]:
+        """Change CH1/CH2 setpoints. Both values are validated before anything
+        is sent. When both change, a lowered current limit is applied first, so
+        the output never passes through a higher voltage with the old, higher
+        current limit. Each value is read back. Returns (volts, amps) setpoints."""
         _channel(ch)
+        if volts is None and amps is None:
+            raise SupplyError("give volts and/or amps")
         st = self._tracking_guard(ch)
-        limit = self.limits.volts(ch)
-        if st.tracking == "series":
-            limit = min(limit, self.limits.series_volts() / 2)  # output is CH1 + CH2
-        v = _check_value(f"CH{ch} voltage", volts, HW_MAX_VOLTS, limit, "V")
-        self.write(f"CH{ch}:VOLT {v:.3f}")
-        actual = self._float(f"CH{ch}:VOLT?")
-        if abs(actual - v) > 0.0015:
-            raise SupplyError(f"CH{ch} voltage reads back {actual:.3f} V after setting {v:.3f} V")
-        return actual
+        v_lim, a_lim = self._setpoint_limits(ch, st.tracking)
+        changes = []
+        if volts is not None:
+            changes.append(("VOLT", "voltage", "V", _check_value(f"CH{ch} voltage", volts, HW_MAX_VOLTS, v_lim, "V")))
+        if amps is not None:
+            changes.append(("CURR", "current", "A", _check_value(f"CH{ch} current", amps, HW_MAX_AMPS, a_lim, "A")))
+        if len(changes) == 2 and changes[1][3] < self.setpoints(ch)[1]:
+            changes.reverse()
+        done: list[str] = []
+        for cmd, word, unit, value in changes:
+            applied = f" ({', '.join(done)} already applied)" if done else ""
+            try:
+                self.write(f"CH{ch}:{cmd} {value:.3f}")
+                actual = self._float(f"CH{ch}:{cmd}?")
+            except Exception as e:
+                raise SupplyError(f"setting CH{ch} {word} to {value:.3f} {unit} failed: {e}{applied}") from e
+            if abs(actual - value) > 0.0015:
+                raise SupplyError(f"CH{ch} {word} reads back {actual:.3f} {unit} after setting "
+                                  f"{value:.3f} {unit}{applied}")
+            done.append(f"{word} {actual:.3f} {unit}")
+        return self.setpoints(ch)
+
+    def set_voltage(self, ch: int, volts: float) -> float:
+        return self.set_channel(ch, volts=volts)[0]
 
     def set_current(self, ch: int, amps: float) -> float:
-        _channel(ch)
-        st = self._tracking_guard(ch)
-        limit = self.limits.amps(ch)
-        if st.tracking == "parallel":
-            limit = min(limit, self.limits.parallel_amps() / 2)  # output is CH1 + CH2
-        a = _check_value(f"CH{ch} current", amps, HW_MAX_AMPS, limit, "A")
-        self.write(f"CH{ch}:CURR {a:.3f}")
-        actual = self._float(f"CH{ch}:CURR?")
-        if abs(actual - a) > 0.0015:
-            raise SupplyError(f"CH{ch} current reads back {actual:.3f} A after setting {a:.3f} A")
-        return actual
+        return self.set_channel(ch, amps=amps)[1]
 
     # ---- outputs --------------------------------------------------------
 
@@ -329,7 +378,21 @@ class SPD3303X:
         if on:
             self._check_live_setpoints(ch, st)
         self.write(f"OUTP CH{ch},{'ON' if on else 'OFF'}")
-        st = self._await_output((1, 2) if coupled else (ch,), on)
+        try:
+            st = self._await_output((1, 2) if coupled else (ch,), on)
+            if on:
+                # the front panel may have changed a setpoint since the check above
+                self._check_live_setpoints(ch, st)
+        except Exception as e:
+            if not on:
+                raise SupplyError(f"switching CH{ch} off could not be confirmed ({e}); its state is "
+                                  "unknown: check the front panel") from e
+            try:
+                self.write(f"OUTP CH{ch},OFF")
+                after = "OFF has been sent"
+            except Exception:
+                after = "sending OFF also failed"
+            raise SupplyError(f"switching CH{ch} on failed ({e}); {after}, check the front panel") from e
         return {"channel": f"CH{ch}", "output": on, "confirmed": True,
                 **({"note": f"{st.tracking} mode: CH1 and CH2 switch together"} if coupled else {}),
                 "status": st.to_dict()}
@@ -347,13 +410,14 @@ class SPD3303X:
                 self.write(f"OUTP CH{ch},OFF")
             except Exception as e:  # keep going: the others must still go off
                 problems.append(f"CH{ch}: {e}")
+        st = None
         try:
             st = self._await_output((1, 2), False)
-        except SupplyError as e:
-            problems.append(str(e))
-            st = self.status()
+        except Exception as e:
+            problems.append(f"confirming: {e}")
         if problems:
-            raise SupplyError("; ".join(problems))
+            raise SupplyError("OFF was sent to every output, but: " + "; ".join(problems)
+                              + ". Check the front panel.")
         return {"ch1": False, "ch2": False, "ch3": "sent (unconfirmable)", "status": st.to_dict()}
 
     # ---- modes and memories ---------------------------------------------
@@ -377,6 +441,9 @@ class SPD3303X:
         self.write(f"*SAV {slot}")
 
     def recall(self, slot: int) -> dict:
+        """Load setpoints and mode from memory 1-5 (refused while CH1/CH2 is on).
+        If the recall itself switches an output on, everything is switched off
+        again, but only after the ~0.2 s it takes to notice."""
         if slot not in range(1, 6):
             raise SupplyError("memory slot must be 1-5")
         if self.status().any_output_on:
@@ -388,13 +455,16 @@ class SPD3303X:
             self.all_off()
             raise SupplyError(f"recalling memory {slot} switched an output on; all outputs are now off")
         sp = {f"CH{c}": dict(zip(("set_volts", "set_amps"), self.setpoints(c))) for c in (1, 2)}
-        over = [f"CH{c}" for c in (1, 2)
-                if sp[f"CH{c}"]["set_volts"] > self.limits.volts(c) + 1e-9
-                or sp[f"CH{c}"]["set_amps"] > self.limits.amps(c) + 1e-9]
+        problems = []
+        for c in (1,) if st.tracking in ("series", "parallel") else (1, 2):
+            try:
+                self._check_live_setpoints(c, st)
+            except LimitError as e:
+                problems.append(str(e))
         result = {"slot": slot, "tracking": st.tracking, **sp}
-        if over:
-            result["warning"] = (f"{', '.join(over)} setpoints exceed the configured limits; "
-                                 "switching those outputs on will be refused until they are lowered")
+        if problems:
+            result["warning"] = ("recalled setpoints break the limits (" + "; ".join(problems)
+                                 + "); switching on will be refused until they are lowered")
         return result
 
     # ---- LAN ------------------------------------------------------------
@@ -431,4 +501,5 @@ def connect(host: str | None = None, serial: str | None = None, limits: Limits |
     or use it as a context manager via `with connect() as psu:`."""
     from .transport import open_transport
 
-    return SPD3303X(open_transport(host, serial), limits or Limits.from_env())
+    limits = limits or Limits.from_env()  # parse first: a bad variable must not leave the supply locked
+    return SPD3303X(open_transport(host, serial), limits)

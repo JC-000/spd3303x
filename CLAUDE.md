@@ -1,9 +1,10 @@
 # spd3303x
 
 Python driver, CLI and MCP server for the Siglent SPD3303X bench supply over USB
-(USBTMC via libusb) or LAN (SCPI on TCP 5025). README.md covers usage; read its
-"Protocol notes" before changing `src/siglent_spd3303x/supply.py` or
-`transport.py`.
+(USBTMC via libusb) or LAN (SCPI on TCP 5025). README.md covers usage. Read
+docs/protocol-notes.md (hardware behaviour) and docs/safety.md (the checks and
+their order) before changing `src/siglent_spd3303x/supply.py` or `transport.py`;
+keep docs/safety.md and the MCP tool docstrings in step with the code.
 
 Machine-specific notes (this bench's supply serial, what is wired to the
 outputs, handoff links) belong in `CLAUDE.local.md`, which is not committed.
@@ -16,8 +17,8 @@ outputs, handoff links) belong in `CLAUDE.local.md`, which is not committed.
   Changing setpoints with the outputs off and reading anything are always fine.
 - Leave the supply as you found it: outputs off, independent mode, and the
   setpoints you found (read them with `uv run spd3303x status` first).
-- Go through the driver (it holds an exclusive lock), not raw pyusb or a socket,
-  so you cannot collide with the MCP server. `spd3303x raw` skips the safety
+- Go through the driver (it holds /tmp/spd3303x.lock across USB and LAN), not
+  raw pyusb or a socket, so you cannot collide with the MCP server. `spd3303x raw` skips the safety
   checks: use it for queries.
 - Unknown queries get no reply and time out after 2 s; that is expected, not a
   dead link.

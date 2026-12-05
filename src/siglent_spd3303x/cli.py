@@ -7,8 +7,21 @@ import argparse
 import json
 import sys
 
-from .supply import SupplyError, connect, summarize
+from .supply import Limits, SupplyError, connect, summarize
 from .transport import NoReply, TransportError, list_usb
+
+
+def _positive_int(s: str) -> int:
+    n = int(s)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return n
+
+
+def _is_query(line: str) -> bool:
+    """SCPI queries have '?' in the header: '*IDN?', 'MEAS:VOLT? CH1'."""
+    header = line.strip().split(None, 1)[0] if line.strip() else ""
+    return header.endswith("?")
 
 
 def _print(obj) -> None:
@@ -34,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("alloff", help="switch every output off")
     p = sub.add_parser("measure", help="read voltage, current and power")
     p.add_argument("channel", type=int, choices=(1, 2))
-    p.add_argument("-n", "--count", type=int, default=1)
+    p.add_argument("-n", "--count", type=_positive_int, default=1)
     p.add_argument("-i", "--interval", type=float, default=0.0, help="seconds between readings")
     p = sub.add_parser("track", help="independent, series or parallel mode (outputs must be off)")
     p.add_argument("mode", choices=("independent", "series", "parallel"))
@@ -43,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("slot", type=int, choices=range(1, 6))
     sub.add_parser("lan", help="LAN settings: IP, mask, gateway, DHCP")
     sub.add_parser("err", help="pop the error queue until it is empty")
-    p = sub.add_parser("raw", help="send one SCPI line; prints the reply if it ends in '?'")
+    p = sub.add_parser("raw", help="send one SCPI line, without any limit checks; prints the reply to a query")
     p.add_argument("line")
 
     args = ap.parse_args(argv)
@@ -55,7 +68,9 @@ def main(argv: list[str] | None = None) -> int:
             for d in devs:
                 print(f"{d.product or 'SPD3000'}  serial {d.serial}  bus {d.bus} address {d.address}")
             return 0
-        with connect(args.host, args.serial) as psu:
+        # Switching off never depends on the limit settings.
+        limits = Limits() if args.cmd == "alloff" else None
+        with connect(args.host, args.serial, limits) as psu:
             if args.cmd == "idn":
                 _print(psu.idn())
             elif args.cmd == "status":
@@ -63,11 +78,7 @@ def main(argv: list[str] | None = None) -> int:
             elif args.cmd == "set":
                 if args.volts is None and args.amps is None:
                     ap.error("give --volts and/or --amps")
-                if args.volts is not None:
-                    psu.set_voltage(args.channel, args.volts)
-                if args.amps is not None:
-                    psu.set_current(args.channel, args.amps)
-                v, a = psu.setpoints(args.channel)
+                v, a = psu.set_channel(args.channel, args.volts, args.amps)
                 _print({"channel": f"CH{args.channel}", "set_volts": v, "set_amps": a})
             elif args.cmd in ("on", "off"):
                 _print(psu.output(args.channel, args.cmd == "on"))
@@ -102,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
                     if e.lstrip("+").startswith("0"):
                         break
             elif args.cmd == "raw":
-                if args.line.rstrip().endswith("?"):
+                if _is_query(args.line):
                     try:
                         print(psu.query(args.line))
                     except NoReply:
