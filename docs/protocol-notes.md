@@ -94,6 +94,16 @@ Returns hex, for example `0x4`. Every bit below has been checked on the hardware
 ## Series and parallel mode
 
 - `OUTP:TRACK 1` selects series and `2` parallel; outputs should be off first.
+- **Series output: across CH1− and CH2+**, the two outermost terminals (CH1−
+  is the leftmost). The supply links CH1+ to CH2− inside, so no jumper is
+  needed: with three 1973 Ω resistors from CH1− to CH2+ and nothing else
+  connected, current flowed as Ohm's law predicts. A soft start to 30 V per
+  channel gave 60.02 V at the output; each channel read its own 30.0 V and
+  11.0 mA against 10.14 mA true, the same +0.9 mA error as in independent
+  mode. Siglent gives 60 V as the series maximum.
+- An external wire from CH1− to CH2+ (series wiring for supplies without the
+  internal link) would short CH2 in parallel mode, where CH1− and CH2− are
+  joined.
 - CH2's setpoints follow CH1's.
 - `OUTP CH1,ON|OFF` switches **both** outputs. `OUTP CH2,…` is refused with
   `-108,Parameter not allowed` and does nothing.
@@ -152,6 +162,11 @@ still (11.7 V after 3.5 s at a 20 mA limit). So:
   the load (see [Series and parallel mode](#series-and-parallel-mode)). The
   parallel-mode trips at a 20 mA setting came from that plus the output
   capacitance charging, not from the load.
+- **Series mode:** either channel's setting trips the series output. With
+  three 1973 Ω resistors across CH1− and CH2+ and a soft start towards 30 V
+  per channel, a 7 mA setting on CH2 alone, then on CH1 alone, each switched
+  the output off at the step after the reading reached 7 mA (18 V per
+  channel, 36 V at the load). Both outputs went off, status `0xc`.
 - Right after a trip the status register shows the output off with its CC bit
   still set (`0x5` for CH1). In independent mode any OFF command clears that
   bit. After a parallel-mode trip both CC bits stayed set (`0xb`, then `0x7`

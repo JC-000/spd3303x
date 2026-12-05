@@ -97,7 +97,8 @@ the same variables, so to go higher, set them for that command.
     in the meantime.
   - If the project requires OCP, the channel's live OCP setting must be at or
     below the required level (in parallel mode CH1's, which guards the
-    combined output; in series mode both).
+    combined output; in series mode each channel's own, since either
+    channel's setting trips the series output).
   - If confirmation fails, or a setpoint now breaks a limit or no longer
     matches the expected value, **`OFF` is sent**, and the error tells you to
     check the front panel. This also covers a switch-on whose own command could

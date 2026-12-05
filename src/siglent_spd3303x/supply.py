@@ -604,7 +604,8 @@ class SPD3303X:
         """This project may require over-current protection to be armed at or
         below a level before switching on. In parallel mode CH1's OCP guards
         the combined output and CH2's is ignored (verified); in series mode
-        both are checked, since which applies has not been verified."""
+        each channel's own requirement is checked (verified: either channel's
+        setting trips the series output)."""
         chans = {"parallel": (1,), "series": (1, 2)}.get(st.tracking, (ch,))
         for c in chans:
             need = self.limits.ocp(c)

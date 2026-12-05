@@ -50,8 +50,9 @@ mcp = MCPServer(
         "bound setpoints, not the current that flows: at a few mA the supply's current limit "
         "runs up to ~2 mA above its setting and its current reading has 1 mA steps, so for "
         "milliamp-sensitive loads ask the user to confirm with a meter. "
-        "In series mode CH2 follows CH1 and the output is across CH1+ and CH2-, at twice "
-        "the CH1 voltage; in parallel mode the current doubles, CH2's terminals are live "
+        "In series mode CH2 follows CH1 and the output is across CH1- and CH2+ (the two "
+        "outermost terminals; the supply links CH1+ to CH2- inside, no jumper), at twice "
+        "the CH1 voltage, at most 60 V; in parallel mode the current doubles, CH2's terminals are live "
         "too, and CH1's current reading includes up to ~20 mA that never reaches the load. "
         "Over-current protection (spd_ocp) is a cutoff in the supply itself that switches "
         "the output off when the current reaches its setting, even if this computer or "
@@ -363,8 +364,11 @@ def spd_all_off() -> dict:
 @mcp.tool(annotations=POWERS_LOAD)
 def spd_tracking(mode: Literal["independent", "series", "parallel"]) -> dict:
     """Set the channel coupling. Series: CH2 follows CH1 and the output is
-    across CH1+ and CH2- at up to 64 V. Parallel: the channels share the load
-    at up to 6.4 A, output on CH1. Refused while CH1 or CH2 is on."""
+    across CH1- and CH2+ (the outermost terminals; the supply links CH1+ to
+    CH2- inside, so no jumper) at up to 60 V. Parallel: the channels share the
+    load at up to 6.4 A, output on CH1, and CH2's terminals are live too. Never
+    choose parallel mode with a wire from CH1- to CH2+ (series wiring on
+    supplies without the internal link): in parallel mode it shorts CH2. Refused while CH1 or CH2 is on."""
     with supply() as psu:
         result = psu.set_tracking(mode).to_dict()
     # an approval was worked out for the old mode (series doubles CH1's volts)
