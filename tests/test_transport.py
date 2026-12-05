@@ -10,6 +10,7 @@ from siglent_spd3303x.transport import TcpTransport, TransportError, parse_host
 
 
 def serve(replies: dict[bytes, bytes]):
+    replies = {b"*OPC?": b"1\n", **replies}  # every new connection is checked with *OPC?
     srv = socket.create_server(("127.0.0.1", 0))
 
     def run():

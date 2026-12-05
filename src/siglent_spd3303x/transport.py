@@ -18,6 +18,10 @@ from pathlib import Path
 SIGLENT_VID = 0xF4EC
 SPD3000_PID = 0x1430
 SCPI_PORT = 5025
+# How long to wait for a reply. Normally the supply answers in milliseconds, but
+# while it shows "Over current protect!" a query sent after a write takes ~2 s.
+# An unsupported query never gets a reply, so it costs this long.
+REPLY_TIMEOUT_S = 5.0
 
 # USBTMC message IDs (USBTMC 1.0, table 2)
 _DEV_DEP_MSG_OUT = 1
@@ -130,7 +134,7 @@ class UsbTransport(Transport):
     """USBTMC (class FE/03/01) over the bulk endpoints. The SPD3303X has no
     interrupt endpoint, so there is no SRQ and no READ_STATUS_BYTE use here."""
 
-    def __init__(self, serial: str | None = None, timeout: float = 2.0, lock_timeout: float = 10.0):
+    def __init__(self, serial: str | None = None, timeout: float = REPLY_TIMEOUT_S, lock_timeout: float = 10.0):
         import usb.core
         import usb.util
 
@@ -231,41 +235,94 @@ class UsbTransport(Transport):
 
 
 class TcpTransport(Transport):
-    """Raw SCPI socket (port 5025) on the supply's LAN port."""
+    """Raw SCPI socket (port 5025) on the supply's LAN port.
 
-    def __init__(self, host: str, port: int = SCPI_PORT, timeout: float = 3.0, lock_timeout: float = 10.0):
+    The socket is opened at the first write, not here: closing a connection
+    that sent nothing makes the supply reset the next one opened within
+    ~0.2 s (verified), and a tool call that is refused before reaching the
+    supply would otherwise do exactly that."""
+
+    def __init__(self, host: str, port: int = SCPI_PORT, timeout: float = REPLY_TIMEOUT_S,
+                 lock_timeout: float = 10.0):
         self.name = f"tcp:{host}:{port}"
         self.timeout = timeout
+        self._addr = (host, port)
         self._lock = _FileLock(lock_timeout)
         self._lock.acquire()
-        try:
-            self._sock = socket.create_connection((host, port), timeout=timeout)
-        except OSError as e:
-            self._lock.release()
-            raise TransportError(f"cannot connect to {host}:{port}: {e}") from e
+        self._sock: socket.socket | None = None
+        self._dropped = False
         self._buf = b""
 
+    def _connect(self, attempts: int = 4, timeout: float = 3.0) -> socket.socket:
+        """Open a connection and check it answers *OPC? before using it. The
+        supply serves one connection at a time: while it is still busy with a
+        dropped one, it resets new ones, so retry for a few seconds."""
+        problem: Exception | None = None
+        for attempt in range(attempts):
+            if attempt:
+                time.sleep(1.0)
+            sock = None
+            try:
+                sock = socket.create_connection(self._addr, timeout=min(timeout, self.timeout))
+                sock.sendall(b"*OPC?\n")
+                reply = b""
+                while not reply.strip().endswith(b"1"):
+                    chunk = sock.recv(64)
+                    if not chunk:
+                        raise ConnectionResetError("closed by the supply")
+                    reply += chunk
+                return sock
+            except OSError as e:  # includes timeouts and resets
+                problem = e
+                if sock is not None:
+                    sock.close()
+        raise TransportError(f"cannot connect to {self._addr[0]}:{self._addr[1]}: {problem}")
+
+    def _drop(self) -> None:
+        """After a missed reply, a late one may still arrive. A raw socket has no
+        way to tell it from the next reply (USBTMC tags do), so the connection
+        is dropped, and the next write opens a fresh one."""
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+        self._sock = None
+        self._buf = b""
+        self._dropped = True
+
     def write(self, line: str) -> None:
+        if self._sock is None:
+            if self._dropped:
+                time.sleep(0.3)  # let the supply finish with the dropped connection
+                self._dropped = False
+            self._sock = self._connect()
+            self._buf = b""
         try:
             self._sock.sendall(line.encode("ascii") + b"\n")
         except OSError as e:
+            self._drop()  # the next write opens a fresh connection
             raise TransportError(f"LAN write failed: {e}") from e
 
     def read(self, timeout: float | None = None) -> str:
         # Skip blank lines: an error-queue entry quotes the offending command with
         # its newline ("-113,Undefined header,X\n\n"), and that empty line would
         # otherwise be taken as the reply to the next query.
+        if self._sock is None:
+            raise NoReply("no reply from the supply (nothing was sent since the last missed reply)")
         self._sock.settimeout(timeout or self.timeout)
         while True:
             while b"\n" not in self._buf:
                 try:
                     chunk = self._sock.recv(4096)
                 except TimeoutError as e:
-                    self._buf = b""  # a partial line must not prefix the next reply
+                    self._drop()  # a late reply must never be read as the next one
                     raise NoReply("no reply from the supply") from e
                 except OSError as e:
+                    self._drop()
                     raise TransportError(f"LAN read failed: {e}") from e
                 if not chunk:
+                    self._drop()
                     raise TransportError("the supply closed the connection")
                 self._buf += chunk
             line, self._buf = self._buf.split(b"\n", 1)
@@ -275,7 +332,9 @@ class TcpTransport(Transport):
 
     def close(self) -> None:
         try:
-            self._sock.close()
+            if self._sock is not None:
+                self._sock.close()
+                self._sock = None
         finally:
             self._lock.release()
 

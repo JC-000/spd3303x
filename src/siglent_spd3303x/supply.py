@@ -7,6 +7,7 @@ setpoint, so every change here is validated before it is sent and read back
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import os
 import statistics
@@ -14,11 +15,17 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Literal
 
+from .firmware import split_firmware
 from .transport import NoReply, Transport
 
 HW_MAX_VOLTS = 32.0
 HW_MAX_AMPS = 3.2
 CH3_VOLTS = (2.5, 3.3, 5.0)  # selected by the front-panel switch; not readable remotely
+OCP_OFF_AMPS = 3.5  # the default OCP setting, above the 3.2 A maximum: never trips
+TIMER_STEPS = 5
+TIMER_MAX_S = 10000
+# Every valid TIME:SET logs this error although the step is stored (verified).
+_SPURIOUS_TIMER_ERROR = "-103,Invalid separator,TIME:SET"
 
 Tracking = Literal["independent", "series", "parallel"]
 _TRACK_CODE = {"independent": 0, "series": 1, "parallel": 2}
@@ -256,6 +263,10 @@ class SPD3303X:
     transport: Transport
     limits: Limits = field(default_factory=Limits)
     settle_s: float = 0.1  # pause after each command; Siglent suggests 100 ms
+    slow_write_s: float = 1.0  # a write slower than this: 'Over current protect!' is on screen
+    # Set once this connection has sent anything that can power a load (OUTP
+    # CHn,ON or TIME CHn,ON), whether or not the output is still on afterwards.
+    energized: bool = False
     confirm_s: float = 1.5  # how long to wait for SYST:STAT? to show a change
 
     def __enter__(self) -> "SPD3303X":
@@ -267,11 +278,31 @@ class SPD3303X:
     # ---- plumbing -------------------------------------------------------
 
     def write(self, cmd: str) -> None:
+        """Send a command and wait until the supply has processed it. *OPC? is
+        answered only after the commands before it, which normally takes
+        milliseconds. While 'Over current protect!' is on screen each write
+        takes ~2 s, and without this wait they pile up and a later query
+        times out behind them (verified)."""
         self.transport.write(cmd)
+        reply = self.transport.query("*OPC?")
+        if reply.strip() != "1":
+            raise SupplyError(f"*OPC? after {cmd!r} returned {reply!r}")
         time.sleep(self.settle_s)
 
     def query(self, cmd: str) -> str:
         return self.transport.query(cmd)
+
+    def _try_write(self, cmd: str, problems: list[str] | None = None, attempts: int = 1) -> bool:
+        """Best-effort write for clean-up paths: never raises, so the commands
+        after it are still sent. Returns whether the supply confirmed it."""
+        for attempt in range(attempts):
+            try:
+                self.write(cmd)
+                return True
+            except Exception as e:
+                if attempt == attempts - 1 and problems is not None:
+                    problems.append(f"{cmd}: {e}")
+        return False
 
     def _float(self, cmd: str) -> float:
         reply = self.query(cmd)
@@ -283,10 +314,13 @@ class SPD3303X:
     # ---- identity and state ---------------------------------------------
 
     def idn(self) -> dict:
-        parts = (self.query("*IDN?").split(",") + ["", "", "", ""])[:4]
-        maker, model, serial, firmware = (p.strip() for p in parts)
+        # 'Siglent Technologies,SPD3303X,<serial>,1.01.01.03.12R2 V6.3': the last
+        # field is firmware and hardware version, separated by a space.
+        parts = [p.strip() for p in self.query("*IDN?").split(",")] + ["", "", "", ""]
+        maker, model, serial = parts[:3]
+        firmware, hardware = split_firmware(" ".join(p for p in parts[3:] if p))
         return {"manufacturer": maker, "model": model, "serial": serial,
-                "firmware": firmware, "connection": self.transport.name}
+                "firmware": firmware, "hardware": hardware, "connection": self.transport.name}
 
     def status(self) -> Status:
         reply = self.query("SYST:STAT?")
@@ -312,7 +346,8 @@ class SPD3303X:
     def snapshot(self) -> dict:
         """Everything readable in one call: status, setpoints, live readings."""
         st = self.status()
-        out = {"tracking": st.tracking, "status_raw": f"0x{st.raw:x}", "channels": {}}
+        out = {"tracking": st.tracking, "status_raw": f"0x{st.raw:x}", "selected": self.selected(),
+               "channels": {}}
         for ch in (1, 2):
             v, a = self.setpoints(ch)
             r = self.measure(ch)
@@ -321,8 +356,18 @@ class SPD3303X:
                 "output": cs.output, "mode": cs.mode if cs.output else None,
                 "set_volts": v, "set_amps": a,
                 "volts": r.volts, "amps": r.amps, "watts": r.watts,
-                "timer": cs.timer,
+                "ocp_amps": self.ocp(ch),
+                "timer": ("running" if cs.output else "paused") if cs.timer else "off",
+                "waveform_display": cs.waveform_display,
             }
+            if cs.timer and not cs.output:
+                out["channels"][f"CH{ch}"]["timer_note"] = (
+                    "paused: switching this output on resumes the timer program")
+        if self.ocp_message_showing():
+            out["ocp_message"] = (
+                "The supply's screen shows 'Over current protect!': over-current protection has cut "
+                "an output. Every command takes ~2 s until the user presses a front-panel arrow key "
+                "once to clear it")
         if st.tracking in ("series", "parallel"):
             out["note"] = (f"{st.tracking} mode: CH2 follows CH1's setpoints and output switch; "
                            "CH2's CV/CC flag is not meaningful")
@@ -433,11 +478,22 @@ class SPD3303X:
                                   f"{self.confirm_s:g} s after switching it {'on' if on else 'off'}")
             time.sleep(0.1)
 
-    def output(self, ch: int, on: bool) -> dict:
+    def output(self, ch: int, on: bool, expect_volts: float | None = None,
+               expect_amps: float | None = None) -> dict:
         """Switch an output on or off and confirm it from SYST:STAT? (CH3 cannot
-        be confirmed: it has no status bit)."""
+        be confirmed: it has no status bit).
+
+        expect_volts / expect_amps: when switching CH1/CH2 on, the setpoints
+        the caller means to apply. The live setpoints must match them (to the
+        1 mV / 1 mA grid) before switching on and again just after, or the
+        switch-on is refused (or undone). That catches a front-panel change,
+        or a set that went wrong, between setting the values and switching on.
+        In series or parallel mode they apply to CH1, which CH2 follows."""
         _channel(ch, (1, 2, 3))
         if ch == 3:
+            if expect_volts is not None or expect_amps is not None:
+                raise SupplyError("CH3's level comes from a front-panel switch and cannot be read, "
+                                  "so it cannot be checked against expected values")
             if on and not self.limits.ch3_enabled:
                 raise LimitError("CH3 is disabled by SPD3303X_CH3_ENABLED=0", {"ch3_enabled": True})
             self.write(f"OUTP CH3,{'ON' if on else 'OFF'}")
@@ -450,26 +506,94 @@ class SPD3303X:
             raise SupplyError(f"the supply is in {st.tracking} mode: CH1's output switches both "
                               "channels, CH2 cannot be switched on its own")
         if on:
-            self._check_live_setpoints(ch, st)
-        self.write(f"OUTP CH{ch},{'ON' if on else 'OFF'}")
+            self._check_expected(ch, expect_volts, expect_amps)
+            self._switch_on_checks(ch, st)
+            self.energized = True
         try:
+            # inside the try: the command may have been carried out even if
+            # its *OPC? confirmation fails, so a failure must still send OFF
+            self.write(f"OUTP CH{ch},{'ON' if on else 'OFF'}")
             st = self._await_output((1, 2) if coupled else (ch,), on)
             if on:
                 # the front panel may have changed a setpoint since the check above
-                self._check_live_setpoints(ch, st)
+                self._check_expected(ch, expect_volts, expect_amps)
+                self._switch_on_checks(ch, st)
         except Exception as e:
             if not on:
                 raise SupplyError(f"switching CH{ch} off could not be confirmed ({e}); its state is "
                                   "unknown: check the front panel") from e
-            try:
-                self.write(f"OUTP CH{ch},OFF")
+            tripped = self._ocp_trip_message(ch)  # before OFF, which clears the CC flag
+            if self._try_write(f"OUTP CH{ch},OFF", attempts=2):
                 after = "OFF has been sent"
-            except Exception:
+            else:
                 after = "sending OFF also failed"
+            if tripped:
+                raise SupplyError(tripped) from e
             raise SupplyError(f"switching CH{ch} on failed ({e}); {after}, check the front panel") from e
-        return {"channel": f"CH{ch}", "output": on, "confirmed": True,
-                **({"note": f"{st.tracking} mode: CH1 and CH2 switch together"} if coupled else {}),
-                "status": st.to_dict()}
+        note = {}
+        if coupled:
+            note = {"note": f"{st.tracking} mode: CH1 and CH2 switch together"}
+        elif on and st.channel(ch).timer:
+            note = {"note": f"CH{ch}'s paused timer program resumed"}
+        set_v, set_a = self.setpoints(ch)
+        return {"channel": f"CH{ch}", "output": on, "confirmed": True, "set_volts": set_v,
+                "set_amps": set_a, **note, "status": st.to_dict()}
+
+    def _check_expected(self, ch: int, volts: float | None, amps: float | None) -> None:
+        """Refuse unless the live setpoints are the expected ones."""
+        if volts is None and amps is None:
+            return
+        live_v, live_a = self.setpoints(ch)
+        wrong = []
+        for name, want, have, unit in (("voltage", volts, live_v, "V"), ("current limit", amps, live_a, "A")):
+            if want is None:
+                continue
+            if not isinstance(want, (int, float)) or isinstance(want, bool) or not math.isfinite(want):
+                raise SupplyError(f"expected {name} must be a finite number")
+            if abs(round(want, 3) - have) > 0.0015:
+                wrong.append(f"{name} is {have:.3f} {unit}, not the expected {round(want, 3):.3f} {unit}")
+        if wrong:
+            raise SupplyError(f"CH{ch} {' and '.join(wrong)}: refusing to switch on. The setpoints "
+                              "may have been changed at the front panel; set them again")
+
+    def ocp_message_showing(self) -> bool:
+        """Whether 'Over current protect!' is on the supply's screen. No status
+        bit says so, but while it shows every write takes ~2 s, against
+        milliseconds otherwise (verified), so time a write that changes
+        nothing: re-selecting the selected channel."""
+        selected = self.selected()
+        t = time.monotonic()
+        self.transport.write(f"INST CH{selected}")
+        self.transport.query("*OPC?")
+        return time.monotonic() - t > self.slow_write_s
+
+    def _ocp_trip_message(self, ch: int) -> str | None:
+        """If CH1/CH2 reads off with its CC flag set, over-current protection has
+        most likely just cut it (seen on hardware: status 0x5 right after a CH1
+        trip; sending OFF clears the flag)."""
+        try:
+            cs = self.status().channel(ch)
+            if cs.output or cs.mode != "CC":
+                return None
+            ocp = self.ocp(ch)
+        except Exception:
+            return None
+        return (f"CH{ch} was switched on, but over-current protection cut it off at {ocp:g} A: the "
+                f"load drew at least that. The supply shows 'Over current protect!' until a "
+                f"front-panel arrow key is pressed, and answers slowly until then")
+
+    def _switch_on_checks(self, ch: int, st: Status) -> None:
+        """Limits on switching CH1/CH2 on: the live setpoints, and when a timer
+        program is paused on the channel, every step of it, because switching
+        the output on resumes the program (verified)."""
+        over = _Violations()
+        over.check(lambda: self._check_live_setpoints(ch, st))
+        # in any mode: set_tracking refuses while a timer is on, but the front
+        # panel may not
+        for c in (1, 2) if st.tracking in ("series", "parallel") else (ch,):
+            if st.channel(c).timer:
+                over.check(lambda c=c: self._check_timer_steps(c))
+        over.done()
 
     def all_off(self) -> dict:
         """Switch every output off; CH1/CH2 are confirmed, CH3 is sent blind.
@@ -480,17 +604,26 @@ class SPD3303X:
         except Exception:
             coupled = False  # unknown: send everything
         for ch in (1, 3) if coupled else (1, 2, 3):  # CH2 is refused (-108) while coupled
-            try:
-                self.write(f"OUTP CH{ch},OFF")
-            except Exception as e:  # keep going: the others must still go off
-                problems.append(f"CH{ch}: {e}")
+            self._try_write(f"OUTP CH{ch},OFF", problems, attempts=2)  # keep going regardless
         st = None
         try:
             st = self._await_output((1, 2), False)
         except Exception as e:
             problems.append(f"confirming: {e}")
+        # Switching off only pauses a timer program; switching on again would
+        # resume it (verified). Stop it, so that "off" means off for good.
+        timers = [c for c in (1, 2) if st is None or st.channel(c).timer]
+        for ch in timers:
+            self._try_write(f"TIME CH{ch},OFF", problems, attempts=2)
+        if timers:
+            try:
+                st = self.status()
+                if st.ch1.timer or st.ch2.timer or st.any_output_on:
+                    problems.append(f"status still reads {st.to_dict()} after stopping the timers")
+            except Exception as e:
+                problems.append(f"confirming the timers stopped: {e}")
         if problems:
-            raise SupplyError("OFF was sent to every output, but: " + "; ".join(problems)
+            raise SupplyError("switching everything off was attempted, but: " + "; ".join(problems)
                               + ". Check the front panel.")
         return {"ch1": False, "ch2": False, "ch3": "sent (unconfirmable)", "status": st.to_dict()}
 
@@ -499,8 +632,12 @@ class SPD3303X:
     def set_tracking(self, mode: Tracking) -> Status:
         if mode not in _TRACK_CODE:
             raise SupplyError(f"tracking must be one of {', '.join(_TRACK_CODE)}")
-        if self.status().any_output_on:
+        st = self.status()
+        if st.any_output_on:
             raise SupplyError("switch CH1 and CH2 off before changing the tracking mode")
+        if st.ch1.timer or st.ch2.timer:
+            raise SupplyError("a timer program is paused: stop it (or switch everything off) before "
+                              "changing the tracking mode")
         self.write(f"OUTP:TRACK {_TRACK_CODE[mode]}")
         deadline = time.monotonic() + self.confirm_s
         while (st := self.status()).tracking != mode:
@@ -541,7 +678,224 @@ class SPD3303X:
                                  + "); switching on will be refused until they are lowered")
         return result
 
+    # ---- over-current protection (undocumented, verified) -----------------
+
+    def ocp(self, ch: int) -> float:
+        """The OCP setting: the output switches off when the current reaches it.
+        3.5 A, the default, is above the maximum and never trips."""
+        _channel(ch)
+        return self._float(f"CH{ch}:OCP?")
+
+    def set_ocp(self, ch: int, amps: float) -> float:
+        """Set the over-current protection of CH1/CH2; read back to confirm.
+        The supply drops a minus sign (-1 sets 1 A), so the range is checked
+        here first. A trip leaves 'Over current protect!' on the display until
+        a front-panel arrow key is pressed."""
+        _channel(ch)
+        if not isinstance(amps, (int, float)) or isinstance(amps, bool) or not math.isfinite(amps):
+            raise SupplyError("OCP must be a finite number of amps")
+        a = round(amps, 3)
+        if not 0.001 <= a <= OCP_OFF_AMPS:
+            raise SupplyError(f"OCP must be between 0.001 and {OCP_OFF_AMPS:g} A "
+                              f"({OCP_OFF_AMPS:g} A turns it off), not {amps!r}")
+        self.write(f"CH{ch}:OCP {a:.3f}")
+        actual = self.ocp(ch)
+        if abs(actual - a) > 0.0015:
+            raise SupplyError(f"CH{ch} OCP reads back {actual:.3f} A after setting {a:.3f} A")
+        return actual
+
+    # ---- timer (verified) -------------------------------------------------
+
+    def timer_steps(self, ch: int) -> list[dict]:
+        """The five steps of a channel's timer program. The program runs the
+        steps in order, setting the channel to each step's volts and amps for
+        its seconds, then switches the output off."""
+        _channel(ch)
+        steps = []
+        for n in range(1, TIMER_STEPS + 1):
+            reply = self.query(f"TIME:SET? CH{ch},{n}")
+            parts = [p for p in reply.split(",") if p.strip()]
+            try:
+                v, a, secs = float(parts[0]), float(parts[1]), int(float(parts[2]))
+            except (IndexError, ValueError) as e:
+                raise SupplyError(f"TIME:SET? CH{ch},{n} returned {reply!r}") from e
+            steps.append({"step": n, "volts": v, "amps": a, "seconds": secs})
+        return steps
+
+    def _check_timer_steps(self, ch: int, steps: list[dict] | None = None) -> None:
+        """Every step must be within the limits. Steps of 0 s are checked too:
+        whether the supply skips them is not known."""
+        over = _Violations()
+        for s in steps if steps is not None else self.timer_steps(ch):
+            over.check(lambda s=s: _check_value(f"CH{ch} timer step {s['step']} voltage", s["volts"],
+                                                HW_MAX_VOLTS, self.limits.volts(ch), "V",
+                                                lambda x: {f"ch{ch}_volts": x}))
+            over.check(lambda s=s: _check_value(f"CH{ch} timer step {s['step']} current", s["amps"],
+                                                HW_MAX_AMPS, self.limits.amps(ch), "A",
+                                                lambda x: {f"ch{ch}_amps": x}))
+        over.done()
+
+    def _pop_errors(self) -> list[str]:
+        errors = []
+        for _ in range(20):
+            e = self.error()
+            if e.lstrip("+").startswith("0"):
+                break
+            errors.append(e)
+        return errors
+
+    def set_timer_step(self, ch: int, step: int, volts: float, amps: float, seconds: int) -> dict:
+        """Store one step of a channel's timer program (checked against the
+        limits, read back). Refused while that channel's timer is on."""
+        _channel(ch)
+        if step not in range(1, TIMER_STEPS + 1):
+            raise SupplyError(f"timer step must be 1-{TIMER_STEPS}")
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds != int(seconds) \
+                or not 0 <= seconds <= TIMER_MAX_S:
+            raise SupplyError(f"seconds must be a whole number from 0 to {TIMER_MAX_S} "
+                              "(the supply truncates fractions)")
+        seconds = int(seconds)
+        st = self.status()
+        if st.channel(ch).timer:
+            raise SupplyError(f"CH{ch}'s timer is on: stop it before changing its steps")
+        over = _Violations()
+        v = over.check(lambda: _check_value(f"CH{ch} timer step {step} voltage", volts, HW_MAX_VOLTS,
+                                            self.limits.volts(ch), "V", lambda x: {f"ch{ch}_volts": x}))
+        a = over.check(lambda: _check_value(f"CH{ch} timer step {step} current", amps, HW_MAX_AMPS,
+                                            self.limits.amps(ch), "A", lambda x: {f"ch{ch}_amps": x}))
+        over.done()
+        self.write(f"TIME:SET CH{ch},{step},{v:.3f},{a:.3f},{seconds}")
+        other = [e for e in self._pop_errors() if e != _SPURIOUS_TIMER_ERROR]
+        stored = self.timer_steps(ch)[step - 1]
+        if abs(stored["volts"] - v) > 0.0015 or abs(stored["amps"] - a) > 0.0015 or stored["seconds"] != seconds:
+            raise SupplyError(f"CH{ch} timer step {step} reads back {stored} after setting "
+                              f"{v:.3f} V, {a:.3f} A, {seconds} s" + (f" (errors: {other})" if other else ""))
+        return {**stored, **({"errors": other} if other else {})}
+
+    def timer(self, ch: int, on: bool) -> dict:
+        """Start or stop a channel's timer program. Starting it switches the
+        output on by itself, so every step is checked against the limits first.
+        Stopping it switches the output off. Independent mode only."""
+        _channel(ch)
+        st = self.status()
+        steps = None
+        if on:
+            if st.tracking != "independent":
+                raise SupplyError(f"the timer only works in independent mode, not {st.tracking}")
+            steps = self.timer_steps(ch)
+            if not any(s["seconds"] > 0 for s in steps):
+                raise SupplyError(f"CH{ch}'s timer program is empty: give at least one step a duration")
+            self._check_timer_steps(ch, steps)
+            self.energized = True
+
+        def stop(reason: str, cause: Exception | None = None):
+            problems: list[str] = []
+            self._try_write(f"TIME CH{ch},OFF", problems, attempts=2)
+            self._try_write(f"OUTP CH{ch},OFF", problems, attempts=2)
+            after = f"stopping it failed too ({'; '.join(problems)})" if problems else \
+                f"the timer and CH{ch} have been switched off"
+            raise SupplyError(f"{reason}; {after}, check the front panel") from cause
+
+        try:
+            self.write(f"TIME CH{ch},{'ON' if on else 'OFF'}")
+            deadline = time.monotonic() + self.confirm_s
+            while True:
+                st = self.status()
+                cs = st.channel(ch)
+                if (cs.timer and cs.output) if on else not (cs.timer or cs.output):
+                    break
+                if time.monotonic() > deadline:
+                    if on:
+                        stop(f"CH{ch}'s timer did not start (status {st.to_dict()})")
+                    raise SupplyError(f"CH{ch}'s timer or output still reads on after stopping it "
+                                      f"(status {st.to_dict()}): check the front panel")
+                time.sleep(0.1)
+            if on:
+                self._check_timer_steps(ch)  # the front panel may have changed a step since the check
+        except SupplyError as e:
+            if on and "check the front panel" not in str(e):
+                stop(str(e), e)
+            raise
+        except Exception as e:
+            if on:
+                stop(f"starting CH{ch}'s timer could not be confirmed ({e})", e)
+            raise SupplyError(f"stopping CH{ch}'s timer could not be confirmed ({e}): check the "
+                              "front panel") from e
+        return {"channel": f"CH{ch}", "timer": on, "output": st.channel(ch).output,
+                **({"steps": steps} if steps else {}), "status": st.to_dict()}
+
+    # ---- front panel ------------------------------------------------------
+
+    def selected(self) -> int:
+        """The channel the front-panel knob and keys act on."""
+        reply = self.query("INST?")
+        if reply.strip().upper() not in ("CH1", "CH2"):
+            raise SupplyError(f"INST? returned {reply!r}")
+        return int(reply.strip()[-1])
+
+    def select(self, ch: int) -> int:
+        _channel(ch)
+        self.write(f"INST CH{ch}")
+        if (now := self.selected()) != ch:
+            raise SupplyError(f"the selected channel reads CH{now} after selecting CH{ch}")
+        return now
+
+    def waveform_display(self, ch: int, on: bool) -> Status:
+        """Show CH1's or CH2's voltage and current as a graph on the supply's own
+        screen (display only; there is no remote waveform data)."""
+        _channel(ch)
+        st = self.status()
+        if st.channel(ch).waveform_display == on:
+            return st  # sending it again only logs -108
+        self.write(f"OUTP:WAVE CH{ch},{'ON' if on else 'OFF'}")
+        deadline = time.monotonic() + self.confirm_s
+        while (st := self.status()).channel(ch).waveform_display != on:
+            if time.monotonic() > deadline:
+                raise SupplyError(f"CH{ch} waveform display still reads {'off' if on else 'on'}")
+            time.sleep(0.1)
+        return st
+
     # ---- LAN ------------------------------------------------------------
+
+    def set_lan(self, dhcp: bool | None = None, ip: str | None = None, mask: str | None = None,
+                gateway: str | None = None) -> dict:
+        """Change the LAN settings; they take effect at once. Only over USB:
+        over LAN the change would cut the connection making it. A static
+        address needs DHCP off (the supply ignores it otherwise)."""
+        if dhcp is None and ip is None and mask is None and gateway is None:
+            raise SupplyError("give dhcp, ip, mask and/or gateway")
+        if self.transport.name.startswith("tcp:"):
+            raise SupplyError("LAN settings can only be changed over USB: changing them over LAN "
+                              "would cut this connection")
+        values = {}
+        for key, value in (("ip", ip), ("mask", mask), ("gateway", gateway)):
+            if value is not None:
+                try:
+                    values[key] = str(ipaddress.IPv4Address(value.strip()))
+                except (ipaddress.AddressValueError, AttributeError) as e:
+                    raise SupplyError(f"{key} {value!r} is not an IPv4 address") from e
+        if "mask" in values:
+            try:
+                ipaddress.IPv4Network(f"0.0.0.0/{values['mask']}")
+            except ValueError as e:
+                raise SupplyError(f"mask {values['mask']} is not a valid netmask") from e
+        if values and (dhcp is True or (dhcp is None and self.lan().get("dhcp"))):
+            raise SupplyError("a static ip/mask/gateway needs DHCP off: pass dhcp=False with it")
+        if dhcp is False:
+            self.write("DHCP OFF")
+        for key, cmd in (("ip", "IP"), ("mask", "MASK"), ("gateway", "GATE")):
+            if key in values:
+                self.write(f"{cmd} {values[key]}")
+        if dhcp is True:
+            self.write("DHCP ON")
+        time.sleep(0.5)
+        now = self.lan()
+        wrong = [k for k, v in values.items() if now.get(k) != v]
+        if dhcp is not None and now.get("dhcp") != dhcp:
+            wrong.append("dhcp")
+        if wrong:
+            raise SupplyError(f"LAN settings read back {now} (not as set: {', '.join(wrong)})")
+        return now
 
     def lan(self) -> dict:
         info = {}

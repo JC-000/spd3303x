@@ -2,6 +2,7 @@
 
 import math
 import re
+import time
 
 import pytest
 
@@ -24,14 +25,70 @@ class FakeSupply(Transport):
         self._reply: str | None = None
         self.ignore_output = False
         self.errors: list[str] = []
+        self.ocp = {1: 3.5, 2: 3.5}
+        self.inst = 1
+        self.wave = {1: False, 2: False}
+        self.steps = {c: [[0.0, 0.0, 0] for _ in range(5)] for c in (1, 2)}
+        self.timer = {1: False, 2: False}
+        self.trip_on_switch_on = False
+        self.ocp_message = False
+        self.cc_flag = {1: False, 2: False}
+        self.lan = {"IP": "169.254.100.10", "MASK": "255.255.0.0", "GATE": "0.0.0.0", "DHCP": False}
 
     def stat(self) -> int:
         bits = {0: 0b01, 1: 0b11, 2: 0b10}[self.track] << 2
-        return bits | self.out[1] << 4 | self.out[2] << 5
+        return (bits | self.cc_flag[1] | self.cc_flag[2] << 1 | self.out[1] << 4 | self.out[2] << 5 | self.timer[1] << 6 | self.timer[2] << 7
+                | self.wave[1] << 8 | self.wave[2] << 9)
 
     def write(self, line):
         self.sent.append(line)
-        if m := re.fullmatch(r"CH([12]):(VOLT|CURR) ([\d.]+)", line):
+        if m := re.fullmatch(r"CH([12]):OCP (-?)([\d.]+)", line):
+            if float(m[3]) <= 3.5:  # verified: the minus sign is dropped, > 3.5 ignored
+                self.ocp[int(m[1])] = round(float(m[3]), 3)
+        elif m := re.fullmatch(r"CH([12]):OCP\?", line):
+            self._reply = f"{self.ocp[int(m[1])]:.3f}"
+        elif m := re.fullmatch(r"INST CH([12])", line):
+            self.inst = int(m[1])
+        elif line == "INST?":
+            self._reply = f"CH{self.inst}"
+        elif m := re.fullmatch(r"OUTP:WAVE CH([12]),(ON|OFF)", line):
+            ch, on = int(m[1]), m[2] == "ON"
+            if self.wave[ch] == on:
+                self.errors.append("-108,Parameter not allowed,")
+            self.wave[ch] = on
+        elif m := re.fullmatch(r"TIME:SET CH([12]),([1-5]),([\d.]+),([\d.]+),([\d.]+)", line):
+            v, a, t = float(m[3]), float(m[4]), int(float(m[5]))
+            if v > 32 or a > 3.2 or t > 10000:
+                self.errors.append("-108,Parameter not allowed,")
+            else:
+                self.steps[int(m[1])][int(m[2]) - 1] = [round(v, 3), round(a, 3), t]
+                self.errors.append("-103,Invalid separator,TIME:SET")  # verified quirk
+        elif m := re.fullmatch(r"TIME:SET\? CH([12]),([1-5])", line):
+            v, a, t = self.steps[int(m[1])][int(m[2]) - 1]
+            self._reply = f"{v:.3f},{a:.3f},{t},"
+        elif m := re.fullmatch(r"TIME CH([12]),(ON|OFF)", line):
+            ch, on = int(m[1]), m[2] == "ON"
+            self.timer[ch] = on
+            self.out[ch] = on  # starting switches the output on, stopping switches it off
+            if on:
+                first = next(s for s in self.steps[ch] if s[2] > 0)
+                self.sp[ch] = [first[0], first[1]]
+        elif line == "*OPC?":
+            if self.ocp_message and self.sent[-2:-1] and not self.sent[-2].endswith("?"):
+                time.sleep(0.1)  # stands in for the ~2 s each write takes under the message
+            self._reply = "1"
+        elif line == "SYST:ERR?":
+            self._reply = self.errors.pop(0) if self.errors else "+0, No error"
+        elif m := re.fullmatch(r"(IP|MASK|GATE) ([\d.]+)", line):
+            if not self.lan["DHCP"]:
+                self.lan[m[1]] = m[2]
+        elif m := re.fullmatch(r"DHCP (ON|OFF)", line):
+            self.lan["DHCP"] = m[1] == "ON"
+        elif m := re.fullmatch(r"(IP|MASK|GATE)\?", line):
+            self._reply = self.lan[m[1]]
+        elif line == "DHCP?":
+            self._reply = f"DHCP:{'ON' if self.lan['DHCP'] else 'OFF'}"
+        elif m := re.fullmatch(r"CH([12]):(VOLT|CURR) ([\d.]+)", line):
             ch, kind, v = int(m[1]), m[2], float(m[3])
             if v <= (32 if kind == "VOLT" else 3.2):
                 self.sp[ch][kind == "CURR"] = v
@@ -45,6 +102,12 @@ class FakeSupply(Transport):
                 self.out[ch] = on
                 if self.track and ch == 1:
                     self.out[2] = on
+                if on and ch in (1, 2) and self.trip_on_switch_on:
+                    self.out[ch] = False
+                    self.cc_flag[ch] = True  # verified: 0x5 after a CH1 trip
+                    self.ocp_message = True
+                elif not on and ch in (1, 2):
+                    self.cc_flag[ch] = False
         elif m := re.fullmatch(r"OUTP:TRACK ([012])", line):
             self.track = int(m[1])
         elif m := re.fullmatch(r"(CH[12]):(VOLT|CURR)\?", line):
@@ -57,10 +120,6 @@ class FakeSupply(Transport):
             self._reply = f"0x{self.stat():x}"
         elif line == "*IDN?":
             self._reply = "Siglent Technologies,SPD3303X,SPDTEST,1.01.01.03.12R2 V6.3"
-        elif line == "IP?":
-            self._reply = "0.0.0.0"
-        elif line == "DHCP?":
-            self._reply = "DHCP:ON"
         elif line.endswith("?"):
             self._reply = None
 
@@ -80,7 +139,7 @@ def fake():
 
 
 def psu(fake, **limits):
-    return SPD3303X(fake, Limits(**limits), settle_s=0, confirm_s=0.2)
+    return SPD3303X(fake, Limits(**limits), settle_s=0, confirm_s=0.2, slow_write_s=0.05)
 
 
 def test_status_decode():
@@ -197,8 +256,9 @@ def test_recall_refused_when_on(fake):
 
 
 def test_lan_note(fake):
+    fake.lan.update(IP="0.0.0.0", DHCP=True)
     info = psu(fake).lan()
-    assert info["dhcp"] is True and "note" in info and info["mask"] is None
+    assert info["dhcp"] is True and "note" in info
 
 
 def test_limits_from_env(monkeypatch):
@@ -301,7 +361,7 @@ def test_all_off_reports_unconfirmed(fake):
         if line == "SYST:STAT?":
             fake._reply = None
     fake.write = write
-    with pytest.raises(SupplyError, match="OFF was sent"):
+    with pytest.raises(SupplyError, match="switching everything off was attempted"):
         p.all_off()
 
 

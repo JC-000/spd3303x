@@ -120,3 +120,72 @@ def test_hardware_maximum_is_never_offered(fake):
     with pytest.raises(ToolError, match="maximum"):
         run(srv.spd_set(1, ctx, volts=40))
     assert not ctx.asked
+
+
+# ---- timer programs go through the same approval ----------------------------
+
+def test_timer_step_over_cap_declined_stores_nothing(fake):
+    ctx = Ctx("decline")
+    with pytest.raises(ToolError, match="did not approve"):
+        run(srv.spd_timer_set(1, 1, 12.0, 1.0, 5, ctx))
+    assert fake.steps[1][0] == [0.0, 0.0, 0] and len(ctx.asked) == 1
+
+
+def test_timer_start_with_front_panel_step_over_cap_asks(fake):
+    fake.steps[1][0] = [3.0, 0.1, 3]
+    fake.steps[1][1] = [12.0, 0.1, 3]  # stored from the front panel, above the 5 V cap
+    ctx = Ctx("decline")
+    with pytest.raises(ToolError, match="did not approve"):
+        run(srv.spd_timer(1, True, ctx))
+    assert "step 2" in ctx.asked[0] and not fake.timer[1] and not fake.out[1]
+    ctx = Ctx(True)
+    run(srv.spd_timer(1, True, ctx))
+    assert fake.timer[1] and fake.out[1]
+    srv.spd_all_off()
+    assert not fake.timer[1] and srv._overrides == {}
+
+
+def test_ocp_and_display_tools(fake):
+    assert srv.spd_ocp(1, 0.2)["ocp_amps"] == 0.2
+    out = srv.spd_display(2, waveform=True, select=True)
+    assert out == {"selected": "CH2", "waveform_display": {"CH1": False, "CH2": True}}
+    with pytest.raises(ToolError, match="between"):
+        srv.spd_ocp(1, -1)
+
+
+def test_spd_output_passes_expected_values(fake):
+    run(srv.spd_set(1, Ctx(), volts=3.3, amps=0.1))
+    fake.sp[1][0] = 2.0
+    with pytest.raises(ToolError, match="not the expected 3.300 V"):
+        run(srv.spd_output(1, True, Ctx(), expect_volts=3.3, expect_amps=0.1))
+    assert not fake.out[1]
+
+
+def test_approval_ends_when_switch_on_trips_within_the_call(fake):
+    run(srv.spd_set(1, Ctx(True), volts=12.0))
+    assert srv._overrides == {"ch1_volts": 12.0}
+    fake.trip_on_switch_on = True
+    with pytest.raises(ToolError, match="over-current protection"):
+        run(srv.spd_output(1, True, Ctx()))
+    assert srv._overrides == {}  # powered and off again: the approval is used up
+
+
+def test_stored_timer_step_approval_is_one_time(fake):
+    ctx = Ctx(True)
+    run(srv.spd_timer_set(1, 1, 12.0, 0.1, 3, ctx))
+    assert fake.steps[1][0] == [12.0, 0.1, 3] and "starting the program will ask again" in ctx.asked[0]
+    assert srv._overrides == {}
+    with pytest.raises(ToolError, match="did not approve"):
+        run(srv.spd_set(1, Ctx("decline"), volts=12.0))
+    start = Ctx("decline")
+    with pytest.raises(ToolError, match="did not approve"):
+        run(srv.spd_timer(1, True, start))
+    assert start.asked and not fake.timer[1]
+
+
+def test_tracking_change_ends_approvals(fake):
+    fake.track = 1
+    run(srv.spd_set(1, Ctx(True), volts=6.0))  # series: CH1's limit covers the 12 V total
+    assert srv._overrides
+    srv.spd_tracking("independent")
+    assert srv._overrides == {}

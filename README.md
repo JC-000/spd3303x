@@ -25,6 +25,10 @@ to script the supply, or to let Claude read and drive it.
   - CH3 cannot be read back.
 
   The details are in [docs/protocol-notes.md](docs/protocol-notes.md).
+- **Everything the supply does remotely**, including undocumented over-current
+  protection (a cutoff in the supply itself, which works even if the computer
+  fails) and timer programs, whose steps are checked against the cap like any
+  setpoint.
 - **One lock** across USB and LAN, so the CLI and the MCP server can share the
   supply without interleaving commands.
 
@@ -70,8 +74,14 @@ spd3303x on 1 / off 1 / alloff
 spd3303x measure 1 -n 20 -i 0.5    # statistics over 20 readings
 spd3303x track series|parallel|independent
 spd3303x save 2 / recall 2
+spd3303x ocp 1 0.25                # over-current protection: CH1 cuts off at 0.25 A
+spd3303x timer 1 set 1 5 0.2 10    # timer step 1: 5 V, 0.2 A for 10 s
+spd3303x timer 1 show|on|off
+spd3303x display 1 --wave on       # the supply's own V/I graph; --select picks the knob's channel
 spd3303x lan                       # IP / mask / gateway / DHCP
+spd3303x lan --dhcp on             # change them (over USB only)
 spd3303x err                       # drain the error queue
+spd3303x firmware                  # compare with Siglent's download page (installs nothing)
 spd3303x raw 'MEAS:VOLT? CH1'      # one SCPI line, unchecked (diagnostics only)
 ```
 
@@ -89,8 +99,9 @@ claude mcp add spd3303x -s local -e SPD3303X_MAX_VOLTS=14.4 -e SPD3303X_MAX_AMPS
   -- /path/to/spd3303x/.venv/bin/spd3303x-mcp
 ```
 
-Eleven tools cover status, measurement, setpoints, outputs, tracking mode,
-memories, LAN status and the error queue. Tools that can power a load are
+Eighteen tools cover status, measurement, setpoints, outputs, tracking mode,
+over-current protection, timer programs, memories, the front-panel display,
+LAN settings, the error queue and a firmware check. Tools that can power a load are
 marked destructive, and going above the cap asks you first.
 [docs/mcp-tools.md](docs/mcp-tools.md) has the full reference, the Claude
 Desktop setup and an example session.
@@ -115,6 +126,8 @@ with connect() as psu:                     # same precedence and limits as the C
 - [docs/protocol-notes.md](docs/protocol-notes.md): how the hardware actually
   behaves, including low-current accuracy.
 - [docs/lan.md](docs/lan.md): the 10 Mb/s LAN port, DHCP, and direct cabling.
+- [docs/firmware.md](docs/firmware.md): checking for firmware updates, and how
+  to install one safely with Siglent's software.
 
 ## Prior work
 

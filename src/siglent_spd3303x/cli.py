@@ -7,6 +7,7 @@ import argparse
 import json
 import sys
 
+from .firmware import FirmwareCheckError, compare, fetch_page
 from .supply import Limits, SupplyError, connect, summarize
 from .transport import NoReply, TransportError, list_usb
 
@@ -36,6 +37,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("devices", help="list Siglent supplies on USB without opening them")
     sub.add_parser("idn", help="identify the supply")
+    sub.add_parser("firmware", help="compare the installed firmware with Siglent's download page (installs nothing)")
     sub.add_parser("status", help="tracking mode, outputs, setpoints and live readings")
     p = sub.add_parser("set", help="change CH1/CH2 setpoints (read back to confirm)")
     p.add_argument("channel", type=int, choices=(1, 2))
@@ -44,6 +46,9 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("on", "off"):
         p = sub.add_parser(name, help=f"switch an output {name}")
         p.add_argument("channel", type=int, choices=(1, 2, 3))
+        if name == "on":
+            p.add_argument("-v", "--volts", type=float, help="refuse unless the voltage setpoint is this")
+            p.add_argument("-a", "--amps", type=float, help="refuse unless the current setpoint is this")
     sub.add_parser("alloff", help="switch every output off")
     p = sub.add_parser("measure", help="read voltage, current and power")
     p.add_argument("channel", type=int, choices=(1, 2))
@@ -54,7 +59,29 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("save", "recall"):
         p = sub.add_parser(name, help=f"{name} setpoints {'to' if name == 'save' else 'from'} memory 1-5")
         p.add_argument("slot", type=int, choices=range(1, 6))
-    sub.add_parser("lan", help="LAN settings: IP, mask, gateway, DHCP")
+    p = sub.add_parser("ocp", help="read or set over-current protection (3.5 A = off)")
+    p.add_argument("channel", type=int, choices=(1, 2))
+    p.add_argument("amps", type=float, nargs="?")
+    p = sub.add_parser("timer", help="timer program: show, set a step, start or stop")
+    p.add_argument("channel", type=int, choices=(1, 2))
+    tsub = p.add_subparsers(dest="timer_cmd", required=True)
+    tsub.add_parser("show")
+    t = tsub.add_parser("set", help="store one step: STEP VOLTS AMPS SECONDS")
+    t.add_argument("step", type=int, choices=range(1, 6))
+    t.add_argument("volts", type=float)
+    t.add_argument("amps", type=float)
+    t.add_argument("seconds", type=int)
+    tsub.add_parser("on", help="start the program (switches the output on)")
+    tsub.add_parser("off", help="stop the program (switches the output off)")
+    p = sub.add_parser("display", help="front panel: waveform graph on/off, select a channel")
+    p.add_argument("channel", type=int, choices=(1, 2))
+    p.add_argument("--wave", choices=("on", "off"))
+    p.add_argument("--select", action="store_true")
+    p = sub.add_parser("lan", help="LAN settings: show them, or change them (over USB only)")
+    p.add_argument("--dhcp", choices=("on", "off"))
+    p.add_argument("--ip")
+    p.add_argument("--mask")
+    p.add_argument("--gateway")
     sub.add_parser("err", help="pop the error queue until it is empty")
     p = sub.add_parser("raw", help="send one SCPI line, without any limit checks; prints the reply to a query")
     p.add_argument("line")
@@ -68,6 +95,13 @@ def main(argv: list[str] | None = None) -> int:
             for d in devs:
                 print(f"{d.product or 'SPD3000'}  serial {d.serial}  bus {d.bus} address {d.address}")
             return 0
+        if args.cmd == "firmware":
+            with connect(args.host, args.serial) as psu:
+                ident = psu.idn()
+            # The supply is released before the web request, so a slow page never holds the lock.
+            field = " ".join(x for x in (ident["firmware"], ident["hardware"]) if x)
+            _print(compare(ident["model"], field, fetch_page()))
+            return 0
         # Switching off never depends on the limit settings.
         limits = Limits() if args.cmd == "alloff" else None
         with connect(args.host, args.serial, limits) as psu:
@@ -80,8 +114,10 @@ def main(argv: list[str] | None = None) -> int:
                     ap.error("give --volts and/or --amps")
                 v, a = psu.set_channel(args.channel, args.volts, args.amps)
                 _print({"channel": f"CH{args.channel}", "set_volts": v, "set_amps": a})
-            elif args.cmd in ("on", "off"):
-                _print(psu.output(args.channel, args.cmd == "on"))
+            elif args.cmd == "on":
+                _print(psu.output(args.channel, True, args.volts, args.amps))
+            elif args.cmd == "off":
+                _print(psu.output(args.channel, False))
             elif args.cmd == "alloff":
                 _print(psu.all_off())
             elif args.cmd == "measure":
@@ -105,7 +141,33 @@ def main(argv: list[str] | None = None) -> int:
             elif args.cmd == "recall":
                 _print(psu.recall(args.slot))
             elif args.cmd == "lan":
-                _print(psu.lan())
+                if any(x is not None for x in (args.dhcp, args.ip, args.mask, args.gateway)):
+                    dhcp = None if args.dhcp is None else args.dhcp == "on"
+                    _print(psu.set_lan(dhcp, args.ip, args.mask, args.gateway))
+                else:
+                    _print(psu.lan())
+            elif args.cmd == "ocp":
+                if args.amps is None:
+                    print(f"CH{args.channel} OCP {psu.ocp(args.channel):.3f} A")
+                else:
+                    print(f"CH{args.channel} OCP {psu.set_ocp(args.channel, args.amps):.3f} A")
+            elif args.cmd == "timer":
+                if args.timer_cmd == "show":
+                    _print(psu.timer_steps(args.channel))
+                elif args.timer_cmd == "set":
+                    _print(psu.set_timer_step(args.channel, args.step, args.volts, args.amps, args.seconds))
+                else:
+                    _print(psu.timer(args.channel, args.timer_cmd == "on"))
+            elif args.cmd == "display":
+                if args.wave is None and not args.select:
+                    ap.error("give --wave on|off and/or --select")
+                if args.wave:
+                    psu.waveform_display(args.channel, args.wave == "on")
+                if args.select:
+                    psu.select(args.channel)
+                st = psu.status()
+                _print({"selected": f"CH{psu.selected()}",
+                        "waveform_display": {"CH1": st.ch1.waveform_display, "CH2": st.ch2.waveform_display}})
             elif args.cmd == "err":
                 for _ in range(20):
                     e = psu.error()
@@ -122,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
                         return 1
                 else:
                     psu.write(args.line)
-    except (SupplyError, TransportError) as e:
+    except (SupplyError, TransportError, FirmwareCheckError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     return 0

@@ -5,6 +5,35 @@ running firmware **1.01.01.03.12R2 V6.3**. These notes explain why the driver
 works the way it does; read them before changing `supply.py` or `transport.py`.
 Observations were made over USB unless a note says LAN.
 
+## Command set
+
+Siglent documents the SCPI commands in the remote-control chapter of the
+[SPD3303X/X-E Quick Start](https://siglentna.com/download/2512/) (EN_02A). As
+the syntax notes there say, only the exact long or short form works: `TIME:SET?`
+is accepted, `TIM:SET?` is an unknown query. Every command below was tried on
+this unit.
+
+| Command | Notes |
+|---|---|
+| `*IDN?`, `SYST:VERS?` | Identity; firmware version alone |
+| `*SAV n`, `*RCL n` | Memories 1-5 |
+| `INST CHn`, `INST?` | The channel the front-panel knob and keys act on |
+| `CHn:VOLT v`, `CHn:CURR a` (and `?`) | Setpoints; without `CHn:` they act on the selected channel |
+| `MEAS:VOLT?`, `MEAS:CURR?`, `MEAS:POWE?` `[CHn]` | Readings |
+| `OUTP CHn,ON/OFF` | CH1, CH2, CH3 |
+| `OUTP:TRACK 0/1/2` | Independent / series / parallel (no query) |
+| `OUTP:WAVE CHn,ON/OFF` | Waveform graph on the supply's screen |
+| `TIME:SET CHn,step,v,a,s`, `TIME:SET? CHn,step`, `TIME CHn,ON/OFF` | Timer program |
+| `SYST:ERR?`, `SYST:STAT?` | Error queue, status register |
+| `IP`, `MASK`, `GATE`, `DHCP` (and `?`) | LAN settings |
+| `CHn:OCP a`, `CHn:OCP?` | **Undocumented.** Over-current protection |
+| `OUTP:WAVE? CHn` | **Undocumented.** Waveform graph `ON`/`OFF` |
+| `*OPC?`, `*STB?`, `*ESR?` | Not in the guide; answer `1`, `0`, and the standard event register |
+
+Not available remotely: the key lock, the beeper, CH3's level, and any other
+`OCP`, `OVP`, lock or local/remote command tried (`SYST:LOC` and `SYST:REM`
+are unknown).
+
 ## USB
 
 - VID `f4ec`, PID `1430`, product "SPD3000". One USBTMC-488 interface
@@ -17,6 +46,9 @@ Observations were made over USB unless a note says LAN.
 
 ## Commands and replies
 
+- `*IDN?` replies `Siglent Technologies,SPD3303X,<serial>,1.01.01.03.12R2 V6.3`.
+  The last field is the firmware build and the hardware version, separated by a
+  space.
 - The supply **never acknowledges a command**.
 - An **out-of-range setpoint is silently ignored**: `CH1:VOLT 99` leaves the
   previous value in place and logs nothing in `SYST:ERR?`. That is why every
@@ -37,6 +69,10 @@ Observations were made over USB unless a note says LAN.
   without it
   ([EEVblog](https://www.eevblog.com/forum/testgear/spd3303x-e-scpi-interface-issues/)),
   so the driver still waits 100 ms after each write.
+- `*OPC?` is answered only after every command before it has been processed.
+  The driver sends it after each write, so writes can never queue up (see
+  over-current protection below, where each write takes 2 s). Normally it
+  costs about 1 ms over USB and 50 ms over LAN.
 
 ## Status register (`SYST:STAT?`)
 
@@ -47,8 +83,8 @@ Returns hex, for example `0x4`. Every bit below has been checked on the hardware
 | 0 / 1 | CH1 / CH2 in CC (1) or CV (0) |
 | 2-3 | Tracking: `01` independent, `11` series, `10` parallel |
 | 4 / 5 | CH1 / CH2 output on |
-| 6 / 7 | CH1 / CH2 timer running (programming guide; not exercised) |
-| 8 / 9 | CH1 / CH2 waveform display (programming guide; not exercised) |
+| 6 / 7 | CH1 / CH2 timer on (running, or paused with the output off) |
+| 8 / 9 | CH1 / CH2 waveform display |
 
 - An output change shows up within about 0.1 s of `OUTP`.
 - The CC bit set exactly when a resistive load needed more than the current
@@ -64,6 +100,67 @@ Returns hex, for example `0x4`. Every bit below has been checked on the hardware
 - In parallel mode CH1 reports the combined current and CH2 reads 0 A, and CH2
   shows CC whenever it is on. In series mode each channel reads its own
   values.
+
+## Over-current protection (undocumented)
+
+- `CHn:OCP <amps>` sets it and `CHn:OCP?` reads it, for CH1 and CH2. The default
+  is 3.5 A, above the 3.2 A maximum, so it never trips. The front panel shows
+  the same setting under "OCP mode" (hold the Right key).
+- Range 0 to 3.5 A on a 1 mA grid. A larger value is silently ignored. **A
+  minus sign is dropped**: `CH2:OCP -1` sets 1 A. The driver accepts 0.001 to
+  3.5 A, and refuses anything else before sending it.
+- When the current reaches the setting, the supply switches the output off by
+  itself, within about 0.3 s. It appears to compare against its own current
+  reading: at 2.5 mA, which read 0.000 A, a 1 mA setting took a moment longer
+  to trip. Treat OCP settings of a few mA as approximate, like the readings.
+- Right after a trip the status register shows the output off with its CC bit
+  still set (`0x5` for CH1). Any OFF command clears that bit.
+- The screen then shows **"Over current protect!"** until someone presses a
+  front-panel arrow key once. No remote command clears it: tried `*CLS`, OFF to
+  every output, OCP and setpoint changes, channel selection, the waveform
+  display, `TIME CH1,OFF`, `OUTP:TRACK 0`, and switching CH1 on and off again.
+  Pressing other keys can switch outputs on, so press one arrow key.
+- While the message shows, the supply still takes commands, and outputs can
+  still be switched on. But it takes **about 2 s to process each write**,
+  while a query that doesn't follow a write still answers at once. The driver
+  uses that difference to detect the message: it times one write that changes
+  nothing (re-selecting the selected channel). `spd_status` reports
+  `ocp_message` when that write takes more than 1 s.
+
+## Timer
+
+- Five steps per channel, each a voltage, a current limit and a duration in
+  whole seconds (0-10,000). Fractions are truncated (2.7 s is stored as 2 s).
+  Values above 32 V, 3.2 A or 10,000 s are refused with `-108` and the step is
+  unchanged.
+- **Every valid `TIME:SET` logs `-103,Invalid separator,TIME:SET`**, although the
+  step is stored. The driver removes that entry from the error queue.
+- `TIME CHn,ON` **switches the output on by itself**. It sets the channel's
+  setpoints to 0, then to each step's values in turn. After the last step with
+  a duration it switches the output off and clears the timer bit. The
+  setpoints stay at the last step's values. The guide says the timer works
+  only in independent mode.
+- `TIME CHn,OFF` stops the program and switches the output off.
+- `OUTP CHn,OFF` only **pauses** a running program: the output goes off and the
+  timer bit stays set (`0x44`). `OUTP CHn,ON` then **resumes** it, moving on to
+  the next step. So the driver checks a paused program's steps before any
+  switch-on, and `all_off` stops timers.
+- The first `MEAS:VOLT?` after a timer starts can return a stale value (once
+  20 V, from an earlier test, with nothing flowing).
+- More generally, readings in the first few hundred ms after an output switches
+  on can lag: over USB, three readings 0.2 s apart averaged 2.0 V for a 3 V
+  setpoint, because the first came before the output had risen. Wait about a
+  second before measuring.
+
+## Waveform display and channel selection
+
+- `OUTP:WAVE CHn,ON` shows a scrolling voltage/current graph on the supply's own
+  screen; status bits 8/9 and `OUTP:WAVE? CHn` follow it. Sending the state it
+  is already in logs `-108`. No waveform data can be read remotely.
+- `INST CHn` changes which channel the front-panel knob edits. While
+  "Over current protect!" was on screen, `INST CH2` read back as CH1. CH2 was
+  selected once the message had been cleared with the Left key. Whether the
+  supply applied it late or the key press moved it is not known.
 
 ## CH3
 
@@ -99,7 +196,15 @@ overwrites a stored slot.
 ## LAN
 
 - Raw SCPI socket on TCP **5025**. Behaviour matches USB, apart from the blank
-  line after error entries described above.
+  line after error entries described above. TCP 111 (the VXI-11 port mapper)
+  is also open, and EasyPower uses VXI-11; there is no web server.
+- **One connection at a time.** Closing a connection that sent nothing, then
+  opening a new one within about 0.2 s, gets the new one reset. A connection
+  opened while the supply is still busy with a dropped one is also reset. So
+  the driver opens the socket at the first write, checks each new connection
+  answers `*OPC?` (retrying for a few seconds), and after a missed reply drops
+  the connection, so that a late reply cannot be read as the answer to the
+  next query.
 - The LAN port **only links at 10 Mb/s** (10baseT full duplex). See
   [lan.md](lan.md).
 - `IP?`, `MASK?`, `GATE?`, `DHCP?` (reply `DHCP:ON`/`DHCP:OFF`). `IP?` reads

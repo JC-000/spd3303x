@@ -22,8 +22,11 @@ outputs, handoff links) belong in `CLAUDE.local.md`, which is not committed.
 - Go through the driver (it holds /tmp/spd3303x.lock across USB and LAN), not
   raw pyusb or a socket, so you cannot collide with the MCP server. `spd3303x raw` skips the safety
   checks: use it for queries.
-- Unknown queries get no reply and time out after 2 s; that is expected, not a
+- Unknown queries get no reply and time out after 5 s; that is expected, not a
   dead link.
+- After an over-current trip the supply shows "Over current protect!" until the
+  user presses one front-panel arrow key (other keys can switch outputs on).
+  Nothing remote clears it; ask the user. Commands take ~2 s each until then.
 
 ## Checks
 

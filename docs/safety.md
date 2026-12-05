@@ -36,16 +36,27 @@ with a low default for projects that have none.
 
 If a request goes over the cap, the server asks **you** before doing anything,
 through MCP elicitation: Claude Code shows a prompt that Claude itself cannot
-answer. This covers a setpoint above the cap, a switch-on whose setpoints are
-above it, and CH3 when it is disabled.
+answer. This covers:
+- a setpoint above the cap;
+- a switch-on whose setpoints are above it;
+- a timer step above it, whether being stored or found in a program that is
+  about to run;
+- CH3 when it is disabled.
 - **Decline**, or close the prompt, and nothing changes.
 - **Approve**, and the cap rises only as far as that request needs, for only the
   channels it named. A request that breaks several caps, such as volts and amps
   together, is one prompt.
 - **How long it lasts:** the approval holds while you work on the powered load.
-  It ends once CH1 and CH2 have been on and are all off again, or at
-  `spd_all_off`, or when the server restarts. An approval for an output that is
-  never switched on lasts until the restart.
+  It ends:
+  - once CH1 and CH2 have been on and are all off again. A call that switched
+    something on counts, even if the output was off again by the time it
+    returned, for example after an OCP trip or a short timer program;
+  - at `spd_all_off`, or a change of tracking mode;
+  - when the server restarts.
+
+  An approval for an output that is never switched on lasts until one of those.
+- **Storing a timer step** above the cap asks once, for that store only. Starting
+  the program asks again, because that is what powers the load.
 - **Where to see it:** `spd_status` shows `cap` (this project's settings) and
   `overrides` (approvals in force).
 - **No prompt, no change:** a client that cannot show the prompt gets a refusal.
@@ -71,21 +82,42 @@ the same variables, so to go higher, set them for that command.
     ignores values it refuses. If the second of two changes fails, the error
     says which one was already applied.
 - **Switching on** (`output`, `spd_output`, `spd3303x on`):
+  - With expected values (`expect_volts` / `expect_amps`, or `on 1 -v 5 -a 0.2` on
+    the command line), the live setpoints must match them, to the 1 mV / 1 mA
+    grid, before switching on and again just after. Otherwise the switch-on is
+    refused, or undone. This catches a set that went wrong, or a front-panel
+    change, between setting the values and switching on. The MCP server tells
+    Claude to pass the values it set or confirmed with you. The reply always
+    shows the setpoints in force.
   - The live setpoints are read and checked against the limits first, because
     someone at the front panel may have changed them.
   - After `OUTP …,ON` the driver waits for the status register to show the
     output on. It then re-checks the setpoints, to catch a front-panel change
     in the meantime.
-  - If confirmation fails or a setpoint now breaks a limit, **`OFF` is sent**,
-    and the error tells you to check the front panel.
+  - If confirmation fails, or a setpoint now breaks a limit or no longer
+    matches the expected value, **`OFF` is sent**, and the error tells you to
+    check the front panel. This also covers a switch-on whose own command could
+    not be confirmed: it may have been carried out anyway.
+- **Timer programs** (`timer`, `spd_timer`, `spd3303x timer`): a program switches the
+  output on by itself and applies each step's values as setpoints. So:
+  - Every step is checked against the limits when it is stored, and all five
+    are checked again before the program starts. A step stored from the front
+    panel is caught there.
+  - After it starts, the steps are checked once more, and the timer and output
+    are switched off if any now breaks a limit.
+  - Switching an output off only pauses its program, and switching it on
+    resumes it. So a switch-on of a channel with a paused program checks the
+    program's steps too.
 - **Switching off**: confirmed from the status register. If confirmation fails,
   the error says the state is unknown.
 - **All off** (`all_off`, `spd_all_off`, `spd3303x alloff`):
   - Sends OFF to every output even if an earlier command fails, then confirms
     CH1 and CH2.
+  - Stops any timer program, so that a later switch-on cannot resume it.
   - It runs without parsing the limit settings, so a bad setting can never stop
     you switching off.
-- **Series/parallel**: refused while CH1 or CH2 is on. CH2 cannot be switched or
+- **Series/parallel**: refused while CH1 or CH2 is on, or while a timer
+  program is paused. CH2 cannot be switched or
   set on its own in those modes (the supply refuses it). The driver says so,
   and confirms both outputs when CH1 is switched.
 - **Recall**: refused while CH1 or CH2 is on. If the recall switches an output on
@@ -93,16 +125,40 @@ the same variables, so to go higher, set them for that command.
   that break the limits produce a warning, and switching on stays refused
   until they are lowered.
 
+## Over-current protection
+
+OCP (`set_ocp`, `spd_ocp`, `spd3303x ocp`) makes the supply switch an output off by
+itself when the current reaches the setting. Unlike everything above, it works
+without this computer: it still protects the load if the host or the connection
+fails. For a fragile load, set it a little above the load's normal draw,
+including its inrush. The setting is read back after it is sent.
+
+After a trip the screen shows "Over current protect!" until someone presses
+**one front-panel arrow key**. Other keys can switch outputs on. Nothing remote
+clears the message. While it shows, every command takes about 2 s, and
+`spd_status` reports `ocp_message`.
+
+OCP compares against the supply's own current reading, so a setting of a few
+mA is as approximate as the reading.
+
 ## Concurrency
+
+Each write is followed by `*OPC?`, which the supply answers only once it has
+processed the write, so commands never queue up behind a slow one.
 
 Every connection, USB or LAN, takes one exclusive lock file
 (`$SPD3303X_LOCK_FILE`, default `/tmp/spd3303x.lock`). The CLI and the MCP
 server therefore never interleave commands, even when one uses USB and the
 other uses LAN. A process waits up to 10 s for the lock.
 
-Within the MCP server, tool calls take an in-process lock with a 20 s timeout.
-`spd_measure` with a reading interval releases the supply between readings, so
-`spd_all_off` can always get in.
+Within the MCP server, tool calls take an in-process lock with a 20 s timeout
+(`spd_all_off` waits up to 90 s rather than give up). `spd_measure` with a
+reading interval releases the supply between readings, so `spd_all_off` can
+always get in.
+
+Over LAN, a connection that fails in any way is dropped, and the next command
+opens a new one, retrying for a few seconds. `all_off` sends each OFF twice
+if the first attempt fails.
 
 ## What this does not protect against
 
