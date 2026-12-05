@@ -35,6 +35,9 @@ claude mcp add spd3303x -s local \
   -- /path/to/spd3303x/.venv/bin/spd3303x-mcp
 ```
 
+Add `-e SPD3303X_MAX_OCP=3.3` (or per channel, `SPD3303X_CH1_MAX_OCP`) to
+require over-current protection at or below that before any switch-on.
+
 Anything above the cap needs your approval at the time; see
 [safety.md](safety.md#caps-per-project-and-approving-more). `claude mcp list`,
 run from the project's directory, shows which server applies. Expect a warning
@@ -66,13 +69,14 @@ error goes to stderr, which the client shows as a failed server.
 | `spd_measure` | `channel` 1-2, `count` 1-600, `interval_s` 0-60, `include_readings` | Mean/min/max/stdev of volts, amps and watts. Blocks for at most 300 s and releases the supply between spaced readings | read-only |
 | `spd_lan_status` | none | IP, mask, gateway, DHCP | read-only |
 | `spd_timer_get` | `channel` 1-2 | The five timer steps (volts, amps, seconds) and whether the timer is off, running or paused | read-only |
-| `spd_ocp` | `channel` 1-2, `amps` 0.001-3.5 | Sets over-current protection, read back; 3.5 A turns it off | not destructive |
+| `spd_ocp` | `channel` 1-2, `amps` 0.001-3.5 | Sets over-current protection, read back; 3.5 A turns it off. Above a required level while the output is on, asks you | not destructive |
 | `spd_timer_set` | `channel`, `step` 1-5, `volts`, `amps`, `seconds` 0-10000 | Stores one timer step, checked against the cap (above it asks you, for this store only) and read back | destructive |
 | `spd_timer` | `channel` 1-2, `on` | Starts the program (switches the output on; every step checked, above the cap asks you) or stops it | destructive |
 | `spd_display` | `channel` 1-2, `waveform`, `select` | The supply's own waveform graph on/off; which channel the knob acts on | not destructive |
 | `spd_lan_config` | `dhcp`, `ip`, `mask`, `gateway` | Changes LAN settings; over USB only | destructive |
 | `spd_set` | `channel` 1-2, `volts`, `amps` | Changes setpoints: validates both first (above the cap it asks you), applies a lowered current first, reads back | destructive |
 | `spd_output` | `channel` 1-3, `on`, `expect_volts`, `expect_amps` | Switches an output, after checking the limits (above the cap it asks you) and, if given, that the live setpoints are the expected ones; confirms it from the status register; sends OFF again if the switch-on cannot be confirmed; reports the setpoints in force | destructive |
+| `spd_ramp` | `channel` 1-2, `volts`, `amps`, `seconds` 1-60, `abort_amps`, `steps` | Soft start: switches on at 0 V and raises the voltage in steps, measuring each; stops and switches off on `abort_amps`, a sustained current limit or an OCP trip; returns the step log | destructive |
 | `spd_tracking` | `mode` | Independent / series / parallel; refused while CH1 or CH2 is on or a timer is paused; ends any approvals | destructive |
 | `spd_save` | `slot` 1-5 | Stores the setpoints in memory, overwriting the slot | destructive |
 | `spd_recall` | `slot` 1-5 | Loads setpoints and mode; refused while an output is on; warns about limits | destructive |
@@ -97,6 +101,8 @@ The server's instructions tell Claude to:
 - treat milliamp-level current limits and readings as approximate;
 - suggest over-current protection for fragile loads, and after a trip ask the
   user to press one front-panel arrow key to clear the message;
+- use `spd_ramp` for the first power-up of old or unknown equipment, or loads
+  with large capacitors;
 - treat starting a timer program like switching the output on, and remember
   that switching an output off only pauses its program;
 - call `spd_all_off` when finished, or if anything looks wrong.

@@ -28,7 +28,10 @@ to script the supply, or to let Claude read and drive it.
 - **Everything the supply does remotely**, including undocumented over-current
   protection (a cutoff in the supply itself, which works even if the computer
   fails) and timer programs, whose steps are checked against the cap like any
-  setpoint.
+  setpoint. A project can require over-current protection before any
+  switch-on.
+- **Soft start** for old or unknown equipment: the voltage rises in steps
+  while the current is watched, and the output switches off if it runs away.
 - **One lock** across USB and LAN, so the CLI and the MCP server can share the
   supply without interleaving commands.
 
@@ -71,6 +74,7 @@ The LAN port only links at 10 Mb/s; see [docs/lan.md](docs/lan.md).
 spd3303x status                    # mode, outputs, setpoints, live readings, limits (JSON)
 spd3303x set 1 -v 3.3 -a 0.2       # CH1 setpoints, checked and read back
 spd3303x on 1 / off 1 / alloff
+spd3303x ramp 1 -v 13.8 -a 1 -s 60 # soft start: 0 V to 13.8 V over 60 s, stops if the current runs away
 spd3303x measure 1 -n 20 -i 0.5    # statistics over 20 readings
 spd3303x track series|parallel|independent
 spd3303x save 2 / recall 2
@@ -86,7 +90,9 @@ spd3303x raw 'MEAS:VOLT? CH1'      # one SCPI line, unchecked (diagnostics only)
 ```
 
 Limits come from the environment, for example
-`SPD3303X_MAX_VOLTS=12 SPD3303X_MAX_AMPS=1 spd3303x set 1 -v 15` is refused.
+`SPD3303X_MAX_VOLTS=12 SPD3303X_MAX_AMPS=1 spd3303x set 1 -v 15` is refused, and
+with `SPD3303X_MAX_OCP=1.5` outputs only switch on with over-current protection
+armed at or below 1.5 A.
 
 ## MCP server
 
@@ -99,7 +105,7 @@ claude mcp add spd3303x -s local -e SPD3303X_MAX_VOLTS=14.4 -e SPD3303X_MAX_AMPS
   -- /path/to/spd3303x/.venv/bin/spd3303x-mcp
 ```
 
-Eighteen tools cover status, measurement, setpoints, outputs, tracking mode,
+Nineteen tools cover status, measurement, setpoints, outputs, soft start, tracking mode,
 over-current protection, timer programs, memories, the front-panel display,
 LAN settings, the error queue and a firmware check. Tools that can power a load are
 marked destructive, and going above the cap asks you first.

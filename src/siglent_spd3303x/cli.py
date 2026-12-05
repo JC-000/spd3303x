@@ -50,6 +50,13 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("-v", "--volts", type=float, help="refuse unless the voltage setpoint is this")
             p.add_argument("-a", "--amps", type=float, help="refuse unless the current setpoint is this")
     sub.add_parser("alloff", help="switch every output off")
+    p = sub.add_parser("ramp", help="soft start: switch on at 0 V and raise the voltage in steps (Ctrl-C switches off)")
+    p.add_argument("channel", type=int, choices=(1, 2))
+    p.add_argument("-v", "--volts", type=float, required=True, help="target voltage")
+    p.add_argument("-a", "--amps", type=float, required=True, help="current limit throughout")
+    p.add_argument("-s", "--seconds", type=float, default=30.0, help="ramp time (default 30, at most 600)")
+    p.add_argument("-n", "--steps", type=_positive_int, help="number of steps (default about one a second)")
+    p.add_argument("--abort-amps", type=float, help="stop and switch off if the current exceeds this")
     p = sub.add_parser("measure", help="read voltage, current and power")
     p.add_argument("channel", type=int, choices=(1, 2))
     p.add_argument("-n", "--count", type=_positive_int, default=1)
@@ -120,6 +127,16 @@ def main(argv: list[str] | None = None) -> int:
                 _print(psu.output(args.channel, False))
             elif args.cmd == "alloff":
                 _print(psu.all_off())
+            elif args.cmd == "ramp":
+                def show(e: dict) -> None:
+                    print(f"{e['t']:6.1f}s  set {e['set_volts']:6.3f} V  read {e['volts']:6.3f} V "
+                          f"{e['amps']:6.3f} A  {e['mode']}", file=sys.stderr, flush=True)
+                result = psu.ramp(args.channel, args.volts, args.amps, args.seconds, steps=args.steps,
+                                  abort_amps=args.abort_amps, on_step=show)
+                result.pop("log")
+                _print(result)
+                if not result["completed"]:
+                    return 1
             elif args.cmd == "measure":
                 import time
 

@@ -98,8 +98,15 @@ Returns hex, for example `0x4`. Every bit below has been checked on the hardware
 - `OUTP CH1,ON|OFF` switches **both** outputs. `OUTP CH2,…` is refused with
   `-108,Parameter not allowed` and does nothing.
 - In parallel mode CH1 reports the combined current and CH2 reads 0 A, and CH2
-  shows CC whenever it is on. In series mode each channel reads its own
-  values.
+  shows CC whenever it is on. CH1's CC flag is not reliable there either: it
+  read CC at 5 mA under a 20 mA limit right after switching on at 10 V, and CV
+  during a slow ramp. In series mode each channel reads its own values.
+- With 2 kΩ on CH1 and 2 kΩ on CH2, CH1 read about 2 mA per volt in parallel
+  mode (5 mA at 2.5 V, 16 mA at 7.5 V). That is twice what the two resistors
+  in parallel (1 kΩ) would draw, and four times one alone. It is unresolved
+  whether the reading is doubled or more current really flows; a meter in
+  series with the load would settle it. Over-current protection acts on this
+  reading (see below).
 
 ## Over-current protection (undocumented)
 
@@ -113,8 +120,15 @@ Returns hex, for example `0x4`. Every bit below has been checked on the hardware
   itself, within about 0.3 s. It appears to compare against its own current
   reading: at 2.5 mA, which read 0.000 A, a 1 mA setting took a moment longer
   to trip. Treat OCP settings of a few mA as approximate, like the readings.
+- **Parallel mode:** CH1's setting guards the combined output and CH2's is
+  ignored (CH2 at 2 mA with 5 mA flowing did not trip). It acts on CH1's
+  combined reading: during a ramp with CH1 at 20 mA, the output went off as the
+  reading passed 16 mA at 7.5 V, at the next step (10 V, ~21 mA read). An
+  earlier guess that the switch-on surge caused parallel-mode trips was wrong.
 - Right after a trip the status register shows the output off with its CC bit
-  still set (`0x5` for CH1). Any OFF command clears that bit.
+  still set (`0x5` for CH1). In independent mode any OFF command clears that
+  bit. After a parallel-mode trip both CC bits stayed set (`0xb`, then `0x7`
+  after returning to independent mode) until the message was cleared.
 - The screen then shows **"Over current protect!"** until someone presses a
   front-panel arrow key once. No remote command clears it: tried `*CLS`, OFF to
   every output, OCP and setpoint changes, channel selection, the waveform
@@ -125,7 +139,26 @@ Returns hex, for example `0x4`. Every bit below has been checked on the hardware
   while a query that doesn't follow a write still answers at once. The driver
   uses that difference to detect the message: it times one write that changes
   nothing (re-selecting the selected channel). `spd_status` reports
-  `ocp_message` when that write takes more than 1 s.
+  `ocp_message` when that write takes more than 1 s, or when an output is off
+  with its CC bit set. **The detection can miss the message:** after two
+  parallel-mode trips it reported none while the user saw it on screen. The
+  screen is the reliable check.
+- The message appears at once, also in parallel mode, and has no prompt.
+
+## What survives a power cycle
+
+Set to marker values, switched off at the power switch and on again:
+
+| Kept | Reset |
+|---|---|
+| OCP settings, CH1 and CH2 | Waveform display (off) |
+| Voltage and current setpoints | Selected channel (CH1) |
+| Timer steps | Outputs (off) |
+| LAN settings (static address, DHCP off) | |
+
+The LAN link took about 15 s to come back after switch-on. OCP settings
+outlive the session that set them, so a project that relies on OCP has to
+check the live setting at every switch-on, which the driver does.
 
 ## Timer
 

@@ -37,6 +37,7 @@ ENV_VARS = frozenset({
     "SPD3303X_HOST", "SPD3303X_SERIAL", "SPD3303X_LOCK_FILE", "SPD3303X_CH3_ENABLED",
     "SPD3303X_MAX_VOLTS", "SPD3303X_MAX_AMPS",
     "SPD3303X_CH1_MAX_VOLTS", "SPD3303X_CH1_MAX_AMPS", "SPD3303X_CH2_MAX_VOLTS", "SPD3303X_CH2_MAX_AMPS",
+    "SPD3303X_MAX_OCP", "SPD3303X_CH1_MAX_OCP", "SPD3303X_CH2_MAX_OCP",
 })
 
 
@@ -88,6 +89,10 @@ class Limits:
     ch2_volts: float = HW_MAX_VOLTS
     ch2_amps: float = HW_MAX_AMPS
     ch3_enabled: bool = True
+    # Over-current protection required before a switch-on: the channel's OCP
+    # setting must be at or below this. None: no requirement.
+    ch1_ocp: float | None = None
+    ch2_ocp: float | None = None
 
     @classmethod
     def from_env(cls) -> "Limits":
@@ -109,7 +114,18 @@ class Limits:
             ch3 = False
         else:
             raise SupplyError(f"$SPD3303X_CH3_ENABLED={raw!r}: use 1/0, true/false, yes/no or on/off")
+        def ocp(*names: str) -> float | None:
+            for n in names:
+                v = _env_float(n)
+                if v is not None:
+                    if not 0.001 <= v <= OCP_OFF_AMPS:
+                        raise SupplyError(f"${n}={v:g}: OCP must be between 0.001 and {OCP_OFF_AMPS:g} A")
+                    return v
+            return None
+
         return cls(
+            ch1_ocp=ocp("SPD3303X_CH1_MAX_OCP", "SPD3303X_MAX_OCP"),
+            ch2_ocp=ocp("SPD3303X_CH2_MAX_OCP", "SPD3303X_MAX_OCP"),
             ch1_volts=pick("SPD3303X_CH1_MAX_VOLTS", "SPD3303X_MAX_VOLTS", hw=HW_MAX_VOLTS),
             ch1_amps=pick("SPD3303X_CH1_MAX_AMPS", "SPD3303X_MAX_AMPS", hw=HW_MAX_AMPS),
             ch2_volts=pick("SPD3303X_CH2_MAX_VOLTS", "SPD3303X_MAX_VOLTS", hw=HW_MAX_VOLTS),
@@ -122,6 +138,9 @@ class Limits:
 
     def amps(self, ch: int) -> float:
         return self.ch1_amps if ch == 1 else self.ch2_amps
+
+    def ocp(self, ch: int) -> float | None:
+        return self.ch1_ocp if ch == 1 else self.ch2_ocp
 
     def series_volts(self) -> float:
         """Limit on CH1+CH2 in series: the CH1 limit if one is configured."""
@@ -142,6 +161,9 @@ class Limits:
         for key, value in raises.items():
             if key == "ch3_enabled":
                 out.ch3_enabled = out.ch3_enabled or bool(value)
+            elif key in ("ch1_ocp", "ch2_ocp"):
+                if getattr(out, key) is not None:  # no requirement stays no requirement
+                    setattr(out, key, min(OCP_OFF_AMPS, max(getattr(out, key), float(value))))
             elif key in hw:
                 setattr(out, key, min(hw[key], max(getattr(out, key), float(value))))
             else:
@@ -363,11 +385,16 @@ class SPD3303X:
             if cs.timer and not cs.output:
                 out["channels"][f"CH{ch}"]["timer_note"] = (
                     "paused: switching this output on resumes the timer program")
+        signs = []
         if self.ocp_message_showing():
+            signs.append("commands are taking ~2 s")
+        signs += [f"CH{c} is off with its CC flag set" for c in (1, 2)
+                  if not st.channel(c).output and st.channel(c).mode == "CC"]
+        if signs:
             out["ocp_message"] = (
-                "The supply's screen shows 'Over current protect!': over-current protection has cut "
-                "an output. Every command takes ~2 s until the user presses a front-panel arrow key "
-                "once to clear it")
+                f"'Over current protect!' is probably on the supply's screen ({'; '.join(signs)}): "
+                "over-current protection has cut an output. Ask the user to check, and to press one "
+                "front-panel arrow key once to clear it. This detection can miss the message")
         if st.tracking in ("series", "parallel"):
             out["note"] = (f"{st.tracking} mode: CH2 follows CH1's setpoints and output switch; "
                            "CH2's CV/CC flag is not meaningful")
@@ -407,18 +434,12 @@ class SPD3303X:
         if volts is None and amps is None:
             raise SupplyError("give volts and/or amps")
         st = self._tracking_guard(ch)
-        v_lim, a_lim = self._setpoint_limits(ch, st.tracking)
+        v, a = self._validated(ch, volts, amps, st)
         changes = []
-        over = _Violations()
-        if volts is not None:
-            v = over.check(lambda: _check_value(f"CH{ch} voltage", volts, HW_MAX_VOLTS, v_lim, "V",
-                                                lambda x: _setpoint_raises(ch, "volts", x, st.tracking)))
+        if v is not None:
             changes.append(("VOLT", "voltage", "V", v))
-        if amps is not None:
-            a = over.check(lambda: _check_value(f"CH{ch} current", amps, HW_MAX_AMPS, a_lim, "A",
-                                                lambda x: _setpoint_raises(ch, "amps", x, st.tracking)))
+        if a is not None:
             changes.append(("CURR", "current", "A", a))
-        over.done()
         if len(changes) == 2 and changes[1][3] < self.setpoints(ch)[1]:
             changes.reverse()
         done: list[str] = []
@@ -434,6 +455,22 @@ class SPD3303X:
                                   f"{value:.3f} {unit}{applied}")
             done.append(f"{word} {actual:.3f} {unit}")
         return self.setpoints(ch)
+
+    def _validated(self, ch: int, volts: float | None, amps: float | None,
+                   st: Status) -> tuple[float | None, float | None]:
+        """Setpoints checked against the limits (one LimitError for every cap
+        they break) and rounded to the supply's grid. Sends nothing."""
+        v_lim, a_lim = self._setpoint_limits(ch, st.tracking)
+        over = _Violations()
+        v = a = None
+        if volts is not None:
+            v = over.check(lambda: _check_value(f"CH{ch} voltage", volts, HW_MAX_VOLTS, v_lim, "V",
+                                                lambda x: _setpoint_raises(ch, "volts", x, st.tracking)))
+        if amps is not None:
+            a = over.check(lambda: _check_value(f"CH{ch} current", amps, HW_MAX_AMPS, a_lim, "A",
+                                                lambda x: _setpoint_raises(ch, "amps", x, st.tracking)))
+        over.done()
+        return v, a
 
     def set_voltage(self, ch: int, volts: float) -> float:
         return self.set_channel(ch, volts=volts)[0]
@@ -536,6 +573,12 @@ class SPD3303X:
         elif on and st.channel(ch).timer:
             note = {"note": f"CH{ch}'s paused timer program resumed"}
         set_v, set_a = self.setpoints(ch)
+        if on:
+            ocp = self.ocp(1 if coupled else ch)
+            if ocp < set_a - 1e-9:
+                note["warning"] = (f"OCP {ocp:g} A is below the {set_a:g} A current limit: the surge "
+                                   "while capacitors in the load charge, which the current limit "
+                                   "allows, can trip it. A soft start (ramp) avoids the surge")
         return {"channel": f"CH{ch}", "output": on, "confirmed": True, "set_volts": set_v,
                 "set_amps": set_a, **note, "status": st.to_dict()}
 
@@ -555,6 +598,22 @@ class SPD3303X:
         if wrong:
             raise SupplyError(f"CH{ch} {' and '.join(wrong)}: refusing to switch on. The setpoints "
                               "may have been changed at the front panel; set them again")
+
+    def _ocp_requirement(self, ch: int, st: Status, over: _Violations) -> None:
+        """This project may require over-current protection to be armed at or
+        below a level before switching on. In parallel mode CH1's OCP guards
+        the combined output and CH2's is ignored (verified); in series mode
+        both are checked, since which applies has not been verified."""
+        chans = {"parallel": (1,), "series": (1, 2)}.get(st.tracking, (ch,))
+        for c in chans:
+            need = self.limits.ocp(c)
+            if need is None:
+                continue
+            have = self.ocp(c)
+            if have > need + 1e-9:
+                state = " (off)" if have > HW_MAX_AMPS else ""
+                over.add(f"CH{c} over-current protection is {have:g} A{state}, and this project requires "
+                         f"it at or below {need:g} A: set it first", {f"ch{c}_ocp": have})
 
     def ocp_message_showing(self) -> bool:
         """Whether 'Over current protect!' is on the supply's screen. No status
@@ -588,6 +647,7 @@ class SPD3303X:
         the output on resumes the program (verified)."""
         over = _Violations()
         over.check(lambda: self._check_live_setpoints(ch, st))
+        self._ocp_requirement(ch, st, over)
         # in any mode: set_tracking refuses while a timer is on, but the front
         # panel may not
         for c in (1, 2) if st.tracking in ("series", "parallel") else (ch,):
@@ -678,6 +738,96 @@ class SPD3303X:
                                  + "); switching on will be refused until they are lowered")
         return result
 
+    # ---- soft start -------------------------------------------------------
+
+    def ramp(self, ch: int, volts: float, amps: float, seconds: float, steps: int | None = None,
+             abort_amps: float | None = None, stop_on_cc: bool = True, max_seconds: float = 600,
+             on_step: Callable[[dict], None] | None = None) -> dict:
+        """Soft start: switch CH1/CH2 on at 0 V with the given current limit and
+        raise the voltage to `volts` in equal steps over `seconds`, measuring at
+        each step. Stops, and switches the output off, if the current goes above
+        `abort_amps`, if the channel sits in current limit (CC) at two steps in
+        a row (stop_on_cc), or if the output goes off (an OCP trip). In parallel
+        mode the CC flags are set whenever the outputs are on, so there "in
+        current limit" means the combined current read 95% of twice the limit
+        or more. The target
+        is checked against the limits before anything changes, and switching on
+        goes through output() with all its checks. Returns the step log; on
+        success the output is left on at `volts`."""
+        _channel(ch)
+        st = self.status()
+        coupled = st.tracking in ("series", "parallel")
+        if ch == 2 and coupled:
+            raise SupplyError(f"the supply is in {st.tracking} mode: ramp CH1, which CH2 follows")
+        if st.channel(ch).output or (coupled and st.any_output_on):
+            raise SupplyError(f"CH{ch} is already on: switch it off before a soft start")
+        if st.channel(ch).timer:
+            raise SupplyError(f"CH{ch} has a paused timer program: stop it before a soft start")
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 1 <= seconds <= max_seconds:
+            raise SupplyError(f"seconds must be from 1 to {max_seconds:g}")
+        steps = steps or max(2, min(100, round(seconds)))
+        if isinstance(steps, bool) or not isinstance(steps, int) or not 2 <= steps <= 200:
+            raise SupplyError("steps must be a whole number from 2 to 200")
+        if seconds / steps < 1:
+            raise SupplyError("allow at least 1 s per step: each step's commands take ~0.4 s, and "
+                              "readings lag a change by a few hundred ms")
+        if abort_amps is not None and (isinstance(abort_amps, bool) or not isinstance(abort_amps, (int, float))
+                                       or not math.isfinite(abort_amps) or abort_amps <= 0):
+            raise SupplyError("abort_amps must be a positive number")
+        target, limit = self._validated(ch, volts, amps, st)  # LimitError before anything changes
+        self.set_channel(ch, 0.0, limit)
+        self.output(ch, True, expect_volts=0.0, expect_amps=limit)
+        dwell = seconds / steps
+        log: list[dict] = []
+        reason = None
+        t0 = time.monotonic()
+        try:
+            cc_run = 0
+            for i in range(1, steps + 1):
+                v_i = round(target * i / steps, 3)
+                self.set_channel(ch, volts=v_i)
+                # measure at the end of the step's slot, so command time does not add up
+                time.sleep(max(0.3, t0 + i * dwell - time.monotonic()))
+                cs = self.status().channel(ch)
+                r = self.measure(ch)
+                entry = {"t": round(time.monotonic() - t0, 2), "set_volts": v_i, "volts": r.volts,
+                         "amps": r.amps, "mode": cs.mode if cs.output else "off"}
+                log.append(entry)
+                if on_step:
+                    on_step(entry)
+                if st.tracking == "parallel":  # CC flags are always set: judge by the reading
+                    limited = r.amps >= 0.95 * 2 * limit
+                else:
+                    limited = cs.mode == "CC"
+                cc_run = cc_run + 1 if cs.output and limited else 0
+                if not cs.output:
+                    reason = f"the output went off at {v_i:g} V (over-current protection?)"
+                elif abort_amps is not None and r.amps > abort_amps:
+                    reason = f"the current reached {r.amps:g} A at {v_i:g} V, above the {abort_amps:g} A abort level"
+                elif stop_on_cc and cc_run >= 2:
+                    reason = (f"the channel stayed in current limit (CC, {limit:g} A) at {v_i:g} V: the "
+                              "load wants more current than allowed")
+                if reason:
+                    break
+        except BaseException as e:  # Ctrl-C included: never leave a half-finished ramp on
+            problems: list[str] = []
+            self._try_write(f"OUTP CH{ch},OFF", problems, attempts=2)
+            if not isinstance(e, Exception):
+                raise
+            raise SupplyError(f"soft start failed at step {len(log) + 1} ({e}); "
+                              + ("switching off failed too: check the front panel" if problems
+                                 else f"CH{ch} has been switched off")) from e
+        if reason:
+            problems = []
+            self._try_write(f"OUTP CH{ch},OFF", problems, attempts=2)
+            return {"channel": f"CH{ch}", "completed": False,
+                    "stopped": reason + ("; switching off failed: check the front panel" if problems
+                                         else f"; CH{ch} has been switched off"),
+                    "log": log}
+        set_v, set_a = self.setpoints(ch)
+        return {"channel": f"CH{ch}", "completed": True, "output": True, "set_volts": set_v,
+                "set_amps": set_a, "log": log}
+
     # ---- over-current protection (undocumented, verified) -----------------
 
     def ocp(self, ch: int) -> float:
@@ -698,6 +848,15 @@ class SPD3303X:
         if not 0.001 <= a <= OCP_OFF_AMPS:
             raise SupplyError(f"OCP must be between 0.001 and {OCP_OFF_AMPS:g} A "
                               f"({OCP_OFF_AMPS:g} A turns it off), not {amps!r}")
+        need = self.limits.ocp(ch)
+        if need is not None and a > need + 1e-9:
+            # Raising it past this project's requirement is fine with the outputs
+            # off (switching on checks it), but not while it is protecting a load.
+            st = self.status()
+            powered = st.any_output_on if st.tracking in ("series", "parallel") else st.channel(ch).output
+            if powered:
+                raise LimitError(f"CH{ch} over-current protection of {a:g} A is above the {need:g} A this "
+                                 f"project requires, and the output is on", {f"ch{ch}_ocp": a})
         self.write(f"CH{ch}:OCP {a:.3f}")
         actual = self.ocp(ch)
         if abs(actual - a) > 0.0015:
@@ -785,7 +944,10 @@ class SPD3303X:
             steps = self.timer_steps(ch)
             if not any(s["seconds"] > 0 for s in steps):
                 raise SupplyError(f"CH{ch}'s timer program is empty: give at least one step a duration")
-            self._check_timer_steps(ch, steps)
+            over = _Violations()
+            over.check(lambda: self._check_timer_steps(ch, steps))
+            self._ocp_requirement(ch, st, over)
+            over.done()
             self.energized = True
 
         def stop(reason: str, cause: Exception | None = None):

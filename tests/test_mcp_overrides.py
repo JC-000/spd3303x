@@ -146,11 +146,11 @@ def test_timer_start_with_front_panel_step_over_cap_asks(fake):
 
 
 def test_ocp_and_display_tools(fake):
-    assert srv.spd_ocp(1, 0.2)["ocp_amps"] == 0.2
+    assert run(srv.spd_ocp(1, 0.2, Ctx()))["ocp_amps"] == 0.2
     out = srv.spd_display(2, waveform=True, select=True)
     assert out == {"selected": "CH2", "waveform_display": {"CH1": False, "CH2": True}}
     with pytest.raises(ToolError, match="between"):
-        srv.spd_ocp(1, -1)
+        run(srv.spd_ocp(1, -1, Ctx()))
 
 
 def test_spd_output_passes_expected_values(fake):

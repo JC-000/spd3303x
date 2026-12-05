@@ -57,7 +57,12 @@ mcp = MCPServer(
         "the connection fails; for fragile loads suggest setting it a little above the "
         "expected draw. After a trip the supply shows 'Over current protect!' until the "
         "user presses a front-panel arrow key, and every command takes ~2 s meanwhile; "
-        "spd_status then reports 'ocp_message'. Ask the user to press one arrow key once. "
+        "spd_status then reports 'ocp_message' when it can tell (it can miss it). Ask the "
+        "user to press one arrow key once. A project can require OCP: then outputs only "
+        "switch on with OCP armed at or below its level ('cap' in spd_status). "
+        "For a first power-up of old or unknown equipment, or loads with large "
+        "capacitors, use spd_ramp (soft start) instead of spd_output: it raises the "
+        "voltage in steps and stops if the current runs away. "
         "A timer program (spd_timer_set, spd_timer) steps a channel through up to five "
         "voltage/current/duration steps and switches the output on by itself: treat "
         "starting it like switching the output on. Switching an output off only pauses its "
@@ -172,9 +177,11 @@ async def _with_approval(ctx: Context, request: str, action: Callable[[SPD3303X]
             how_long = ("The approval lasts until the outputs have been switched on and are all off "
                         "again." if lasting else "This only stores it: starting the program will ask "
                         "again.")
-            message = (f"spd3303x: {request}\n\n{e}. That is above this project's cap "
+            need = "".join(f", CH{c} OCP at or below {v:g} A" for c, v in ((1, cap.ch1_ocp), (2, cap.ch2_ocp))
+                           if v is not None)
+            message = (f"spd3303x: {request}\n\n{e}. That is outside this project's cap "
                        f"(CH1 {cap.ch1_volts:g} V / {cap.ch1_amps:g} A, CH2 {cap.ch2_volts:g} V / "
-                       f"{cap.ch2_amps:g} A). Allow it? {how_long}")
+                       f"{cap.ch2_amps:g} A{need}). Allow it? {how_long}")
             try:
                 answer = await ctx.elicit(message, Approval)
             except Exception as err:
@@ -305,6 +312,36 @@ async def spd_output(channel: Literal[1, 2, 3], on: bool, ctx: Context,
     return await _with_approval(ctx, f"switch CH{channel} on", action)
 
 
+# spd_all_off waits 90 s for the lock: a ramp must end well before that.
+RAMP_MAX_S = 60
+
+
+@mcp.tool(annotations=POWERS_LOAD)
+async def spd_ramp(channel: Literal[1, 2], volts: float, amps: float, seconds: float, ctx: Context,
+                   abort_amps: float | None = None, steps: int | None = None) -> dict:
+    """Soft start: switch CH1 or CH2 on at 0 V with current limit `amps`, then
+    raise the voltage to `volts` in equal steps over `seconds` (1-60; about
+    one step a second unless `steps` is given), measuring at each step. Use it
+    for the first power-up of old or unknown equipment, or loads with large
+    capacitors: a fault shows as current at a low voltage, and there is no
+    switch-on surge to trip over-current protection. It stops and switches the
+    output off if the current exceeds `abort_amps`, if the channel sits in its
+    current limit at two steps in a row, or if the output goes off (an OCP
+    trip). On success the output is left on at `volts`. The output must be off
+    first. Checked like spd_set plus spd_output (above this project's cap the
+    user is asked directly). The reply has the step log (set and measured
+    volts, amps, CV/CC). In series or parallel mode ramp CH1."""
+    if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and seconds > RAMP_MAX_S:
+        raise ToolError(f"seconds must be at most {RAMP_MAX_S} here; split a longer ramp, or use the CLI")
+
+    def action(psu: SPD3303X) -> dict:
+        return psu.ramp(channel, volts, amps, seconds, steps=steps, abort_amps=abort_amps,
+                        max_seconds=RAMP_MAX_S)
+
+    return await _with_approval(ctx, f"soft-start CH{channel} to {volts:g} V, {amps:g} A limit, over "
+                                     f"{seconds:g} s", action)
+
+
 @mcp.tool(annotations=SAFE_CHANGE)
 def spd_all_off() -> dict:
     """Switch CH1, CH2 and CH3 off, stop any timer program (which would
@@ -355,17 +392,25 @@ def spd_recall(slot: Literal[1, 2, 3, 4, 5]) -> dict:
 
 
 @mcp.tool(annotations=SAFE_CHANGE)
-def spd_ocp(channel: Literal[1, 2], amps: float) -> dict:
+async def spd_ocp(channel: Literal[1, 2], amps: float, ctx: Context) -> dict:
     """Set CH1's or CH2's over-current protection: the supply switches the
     output off itself when the current reaches `amps` (0.001-3.5 A; 3.5 A, the
     default, is above the 3.2 A maximum and never trips). Independent of this
     computer, so it protects the load even if the connection fails. Set it
     above the current the load normally draws, including its inrush. A trip
     leaves 'Over current protect!' on the display until the user presses a
-    front-panel arrow key. Read the setting from spd_status."""
-    with supply() as psu:
+    front-panel arrow key. Read the setting from spd_status. In parallel mode
+    CH1's setting guards the combined output and CH2's is ignored. If this
+    project requires OCP (spd_status 'cap', ch1_ocp/ch2_ocp), outputs only
+    switch on with it at or below that, and raising it above while the output
+    is on asks the user. The setting survives a power cycle: set it back to
+    3.5 A when finished if that is how it was found."""
+    def action(psu: SPD3303X) -> dict:
         return {"channel": f"CH{channel}", "ocp_amps": psu.set_ocp(channel, amps),
                 "output": psu.status().channel(channel).output}
+
+    return await _with_approval(ctx, f"set CH{channel} over-current protection to {amps:g} A "
+                                     "while the output is on", action)
 
 
 @mcp.tool(annotations=READ_ONLY)

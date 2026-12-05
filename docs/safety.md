@@ -15,6 +15,7 @@ them in the environment of the CLI or the MCP server:
 | `SPD3303X_MAX_VOLTS`, `SPD3303X_MAX_AMPS` | Limit both CH1 and CH2 |
 | `SPD3303X_CH1_MAX_VOLTS`, `SPD3303X_CH1_MAX_AMPS`, `SPD3303X_CH2_…` | Per-channel limit; overrides the shared one |
 | `SPD3303X_CH3_ENABLED` | `0`/`false`/`no`/`off` refuses to switch CH3 on |
+| `SPD3303X_MAX_OCP`, `SPD3303X_CH1_MAX_OCP`, `SPD3303X_CH2_MAX_OCP` | Require over-current protection: CH1/CH2 only switch on with OCP at or below this (0.001-3.5 A); see [below](#over-current-protection) |
 
 - Values above the hardware maximum are clamped to it.
 - A malformed value or an unknown `SPD3303X_*` name (a typo such as
@@ -94,6 +95,9 @@ the same variables, so to go higher, set them for that command.
   - After `OUTP …,ON` the driver waits for the status register to show the
     output on. It then re-checks the setpoints, to catch a front-panel change
     in the meantime.
+  - If the project requires OCP, the channel's live OCP setting must be at or
+    below the required level (in parallel mode CH1's, which guards the
+    combined output; in series mode both).
   - If confirmation fails, or a setpoint now breaks a limit or no longer
     matches the expected value, **`OFF` is sent**, and the error tells you to
     check the front panel. This also covers a switch-on whose own command could
@@ -108,6 +112,18 @@ the same variables, so to go higher, set them for that command.
   - Switching an output off only pauses its program, and switching it on
     resumes it. So a switch-on of a channel with a paused program checks the
     program's steps too.
+- **Soft start** (`ramp`, `spd_ramp`, `spd3303x ramp`):
+  - The target is checked against the limits before anything changes. The
+    channel is set to 0 V with the current limit and switched on through the
+    same checks as any switch-on, including a required OCP.
+  - The voltage then rises in equal steps (at least 1 s each), measured at
+    the end of each step. It stops and switches the output off if the current
+    passes `abort_amps`, if the channel sits in its current limit at two steps
+    in a row (in parallel mode, where the CC flags are unreliable, judged by
+    the combined reading), or if the output goes off (an OCP trip).
+  - An error during the ramp, or Ctrl-C on the command line, switches the
+    output off. The MCP tool allows at most 60 s, so `spd_all_off`, which
+    waits up to 90 s for the supply, can always follow it.
 - **Switching off**: confirmed from the status register. If confirmation fails,
   the error says the state is unknown.
 - **All off** (`all_off`, `spd_all_off`, `spd3303x alloff`):
@@ -133,10 +149,29 @@ without this computer: it still protects the load if the host or the connection
 fails. For a fragile load, set it a little above the load's normal draw,
 including its inrush. The setting is read back after it is sent.
 
+**A project can require it.** With `SPD3303X_CH1_MAX_OCP=1.5` (or
+`SPD3303X_MAX_OCP` for both channels), CH1 only switches on, or starts a timer
+program or a soft start, with OCP armed at or below 1.5 A. Above that it is a
+cap like any other: the MCP server asks you, and an approval lasts until the
+outputs are all off. Raising OCP above the required level is refused while the
+output is on (the MCP server asks you), and allowed with it off, so it can be
+put back as found. The setting survives a power cycle and so outlives the
+session that set it, which is why it is checked at every switch-on.
+
+In parallel mode only CH1's setting counts. It acts on CH1's combined current
+reading, which with resistive loads read about twice what Ohm's law predicts
+(see [protocol-notes.md](protocol-notes.md#series-and-parallel-mode)): check
+with a meter before relying on a tight parallel-mode setting.
+
+A setting below the current limit can trip on the surge as a load's
+capacitors charge at switch-on. `spd_output` warns when OCP is below the
+current limit; a soft start avoids the surge.
+
 After a trip the screen shows "Over current protect!" until someone presses
 **one front-panel arrow key**. Other keys can switch outputs on. Nothing remote
 clears the message. While it shows, every command takes about 2 s, and
-`spd_status` reports `ocp_message`.
+`spd_status` usually reports `ocp_message`. It has missed it, so the screen is
+the reliable check.
 
 OCP compares against the supply's own current reading, so a setting of a few
 mA is as approximate as the reading.
