@@ -20,7 +20,8 @@ claude mcp add spd3303x -s user \
 `command -v spd3303x-mcp` finds the server after `uv tool install` (see the
 README). From a clone, use `/path/to/spd3303x/.venv/bin/spd3303x-mcp`.
 Use `SPD3303X_HOST=<address>` instead of `SPD3303X_SERIAL` to connect over LAN.
-Restart Claude Code (or run `/mcp`) to load the server.
+Restart Claude Code (or run `/mcp`) to load the server. Do the same in every
+open session after an update; see [Updating](../README.md#updating).
 
 ### Caps per project
 
@@ -125,3 +126,25 @@ The project's cap is 12 V / 1 A, and the user has said a 5 V board drawing about
    makes Claude Code ask the user: "CH1 voltage 13.8 V is above the limit of
    12 V … Allow it?" The user allows it, and the setpoint is applied.
 5. `spd_all_off()` when done. The approval ends, and the cap is 12 V again.
+
+### First power-up of unknown equipment
+
+Based on a real first power-up: a car tape deck with no service manual, on CH1.
+The project's cap is 14.4 V / 3 A. The user has said how the deck is wired.
+
+1. `spd_status`: outputs off, independent mode. Note the setpoints and OCP
+   setting, to put back afterwards.
+2. `spd_ocp(channel=1, amps=0.4)`: a cutoff in the supply itself, above any
+   current limit used below.
+3. `spd_ramp(channel=1, volts=13.2, amps=0.05, seconds=33)`: 0.4 V per second
+   with a 50 mA limit. A short or a reversed part would hold the channel in
+   current limit and stop the ramp. The deck drew 2 mA at 13.2 V: standby.
+4. The user inserts a tape and the voltage collapses. The motor needs more than
+   50 mA, so the supply holds the current and lets the voltage fall. That is
+   the limit working, not a fault in the supply.
+5. The user asks for more: `spd_set(channel=1, amps=0.3)`, still below the OCP
+   setting. The deck runs. To go above 0.4 A, raise OCP first, or it trips.
+6. `spd_all_off()`, then put back the setpoints and OCP setting from step 1.
+
+The ramp only watches the current while the voltage rises. Afterwards the
+current limit and OCP protect the load, so raise them in small steps.

@@ -76,6 +76,20 @@ uv run spd3303x status
 
 The `mcp` extra is only needed for the MCP server.
 
+### Updating
+
+```sh
+uv tool upgrade siglent-spd3303x     # installed with uv tool install
+git pull && uv sync --all-extras     # from a clone, in its directory
+```
+
+`uv tool upgrade` fetches the latest commit even if the version number is the
+same. Switch the outputs off first (`spd3303x alloff`), then restart every open
+Claude Code session, or reconnect the server with `/mcp` in each: a running MCP
+server keeps the old code, including its old safety checks, until it restarts.
+Your caps and other `SPD3303X_*` settings are kept in the client's
+configuration, so they do not change.
+
 ### Linux
 
 Your user needs access to the USB device `f4ec:1430`. A udev rule such as
