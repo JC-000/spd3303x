@@ -1,5 +1,7 @@
 """Soft start and timer when something goes wrong part-way. Fakes only."""
 
+import asyncio
+
 import pytest
 
 from siglent_spd3303x.supply import LimitError, SupplyError
@@ -120,6 +122,50 @@ def test_ramp_abort_in_series_confirms_both_channels(clock):
         p.ramp(1, 10, 0.5, 10, abort_amps=0.035)
 
 
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, asyncio.CancelledError])
+@pytest.mark.parametrize("when", ["before OFF", "*OPC?", "SYST:STAT?"])
+@pytest.mark.parametrize("kind", ["reason", "failure"])
+def test_ctrl_c_while_ramp_switches_off(clock, kind, when, exc):
+    """The first OFF does not get through, and Ctrl-C arrives during the clean-up."""
+    fake = LoadFake(ohms=100)
+    write, read = fake.write, fake.read
+    offs, hit = [], []
+
+    def lossy_write(line):
+        if line == "OUTP CH1,OFF":
+            offs.append(1)
+            if len(offs) == 1:
+                if when == "before OFF":
+                    hit.append(1)
+                    raise exc
+                fake.sent.append(line)
+                return
+            if len(offs) == 2:  # the Ctrl-C clean-up's first try: it takes two
+                fake.sent.append(line)
+                fake._reply = None
+                fake.lose_next = True
+                return
+        write(line)
+
+    def interrupted_read(timeout=None):
+        if getattr(fake, "lose_next", False):
+            fake.lose_next = False
+            raise NoReply("no reply")
+        if offs and not hit and fake.sent[-1] == when:
+            hit.append(1)
+            raise exc
+        return read(timeout)
+
+    fake.write, fake.read = lossy_write, interrupted_read
+
+    def on_step(entry):
+        raise SupplyError("link lost")
+
+    with pytest.raises(exc):
+        psu(fake).ramp(1, 10, 0.5, 10, abort_amps=0.035, on_step=on_step if kind == "failure" else None)
+    assert hit and not fake.out[1]
+
+
 # ---- B1: timer -------------------------------------------------------------
 
 def stuck_timer_fake(then=None):
@@ -155,7 +201,7 @@ def test_timer_failed_start_confirmed_off(clock):
     with pytest.raises(SupplyError, match=r"CH1 has been switched off \(confirmed\)"):
         psu(fake, ch1_volts=5).timer(1, True)
     assert not fake.out[1] and not fake.timer[1]
-    assert fake.sent.count("TIME CH1,OFF") == 1  # stop() is not run twice
+    assert fake.sent.count("TIME CH1,OFF") == 1
 
 
 def test_timer_failed_start_status_unreadable(clock):
@@ -174,6 +220,41 @@ def test_timer_failed_start_status_unreadable(clock):
     with pytest.raises(SupplyError, match="its state could not be read back"):
         psu(fake, ch1_volts=5).timer(1, True)
     assert fake.sent.count("TIME CH1,OFF") == 1
+
+
+def never_starts():
+    """TIME CH1,ON switches the output on, but the timer bit never appears."""
+    fake = FakeSupply()
+    fake.steps[1][0] = [4.0, 0.1, 100]
+    write = fake.write
+
+    def wrapped(line):
+        if line == "TIME CH1,ON":
+            fake.sent.append(line)
+            fake.out[1] = True
+            return
+        write(line)
+
+    fake.write = wrapped
+    return fake
+
+
+def test_timer_that_does_not_start_is_stopped_once(clock):
+    fake = never_starts()  # stop() is called inside the try: its error must not be handled again
+    with pytest.raises(SupplyError, match=r"did not start .*; CH1 has been switched off \(confirmed\)"):
+        psu(fake, ch1_volts=5).timer(1, True)
+    assert not fake.out[1]
+    assert fake.sent.count("TIME CH1,OFF") == 1
+
+
+def test_ctrl_c_while_a_timer_that_did_not_start_is_stopped(clock):
+    fake = never_starts()
+    interrupt_once(fake, lambda line: line == "TIME CH1,OFF")
+    with pytest.raises(KeyboardInterrupt):
+        psu(fake, ch1_volts=5).timer(1, True)
+    assert not fake.out[1]
+    # the interrupted attempt is not recorded; one clean-up pair follows it
+    assert fake.sent.count("TIME CH1,OFF") == 1 and fake.sent.count("OUTP CH1,OFF") == 1
 
 
 # ---- A6: the read-back after a finished ramp -------------------------------
@@ -303,6 +384,14 @@ def test_timer_off_status_lost_once_says_so(clock):
     assert r["status"] is None and r["output"] is False
     assert "could not be read before stopping (no reply)" in r["warning"]
     assert "CH1 has been switched off (confirmed)" in r["warning"]
+
+
+def test_timer_off_status_lost_and_off_ignored_is_an_error(clock):
+    fake = running_timer([1])
+    hook(fake, before=lambda line: line in ("TIME CH1,OFF", "OUTP CH1,OFF"))
+    with pytest.raises(SupplyError, match="stopping CH1's timer: CH1 STILL READS ON"):
+        psu(fake).timer(1, False)
+    assert fake.out[1] and fake.timer[1]
 
 
 @pytest.mark.parametrize("acked,words", [(True, "acknowledged"), (False, "sent but not acknowledged")])

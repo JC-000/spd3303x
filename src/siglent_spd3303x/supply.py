@@ -948,7 +948,13 @@ class SPD3303X:
         and a required OCP are checked before anything changes, so a LimitError
         means nothing was changed; switching on goes through output() with all its
         checks. Returns the step log; on
-        success the output is left on at `volts`. `check` is a stop request,
+        success the output is left on at `volts` (`completed` True). A stop
+        returns `completed` False and `output` False only once the output reads
+        back as off; a stop that cannot be confirmed, and a failure, raise
+        SupplyError. A result can carry `warning` (in current limit at the last
+        step, or the setpoints could not be read back: `set_volts` and
+        `set_amps` are then None) and `note` (`abort_amps` is above the current
+        limit). `check` is a stop request,
         called before the first write, before each step and at least every
         RAMP_CHECK_S s of a step's wait: raising from it stops the soft start,
         with the output switched off if it was already on."""
@@ -1017,6 +1023,14 @@ class SPD3303X:
             if not isinstance(e, Exception):
                 self._try_write(f"OUTP CH{ch},OFF", attempts=2)
             raise
+
+        def switch_off() -> tuple[str, str]:
+            try:
+                return self._off_and_confirm(ch, coupled)
+            except BaseException:  # Ctrl-C during the clean-up (it raises no Exception)
+                self._try_write(f"OUTP CH{ch},OFF", attempts=2)
+                raise
+
         dwell = seconds / steps
         log: list[dict] = []
         reason = None
@@ -1064,7 +1078,7 @@ class SPD3303X:
             if not isinstance(e, Exception):  # no confirm wait
                 self._try_write(f"OUTP CH{ch},OFF", attempts=2)
                 raise
-            _, text = self._off_and_confirm(ch, coupled)
+            _, text = switch_off()
             what = (f"soft start stopped at step {len(log) + 1} of {steps}: {e}" if isinstance(e, _RampStop)
                     else f"soft start failed at step {len(log) + 1} ({e})")
             raise SupplyError(f"{what}; {text}") from e
@@ -1075,7 +1089,7 @@ class SPD3303X:
             note = {"note": f"abort_amps {abort_amps:g} A is above the {ceiling:g} A current limit, so it "
                             "could not have stopped this ramp"}
         if reason:
-            state, text = self._off_and_confirm(ch, coupled)
+            state, text = switch_off()
             if state != "off":
                 last = log[-1]
                 raise SupplyError(f"soft start stopped: {reason}; {text}. {len(log)} steps were logged, "
@@ -1237,9 +1251,15 @@ class SPD3303X:
         class Final(SupplyError):
             """An error that already says what was done: not to be handled again."""
 
+        sent_off = False  # by interrupted(), in full: stop() and the handler below both call it
+
         def interrupted() -> None:  # Ctrl-C: OFF, with no wait for confirmation
+            nonlocal sent_off
+            if sent_off:
+                return
             self._try_write(f"TIME CH{ch},OFF", attempts=2)
             self._try_write(f"OUTP CH{ch},OFF", attempts=2)
+            sent_off = True
 
         def stop(reason: str, cause: Exception | None = None):
             try:
