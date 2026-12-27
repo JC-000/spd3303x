@@ -676,16 +676,31 @@ class SPD3303X:
         1 mV / 1 mA grid) before switching on and again just after, or the
         switch-on is refused (or undone). That catches a front-panel change,
         or a set that went wrong, between setting the values and switching on.
-        In series or parallel mode they apply to CH1, which CH2 follows."""
+        In series or parallel mode they apply to CH1, which CH2 follows.
+
+        Switching off, an OFF that finds the supply unreachable is not repeated
+        or read back: the call fails at once. Longest the lock is then held: 31 s
+        over a dead LAN (55 s if it accepts connections but does not answer),
+        about the same with lost replies; only a LAN link that keeps failing and
+        recovering can stretch that (to about 200 s)."""
         _channel(ch, (1, 2, 3))
 
-        def send_off() -> tuple[bool, str]:  # two attempts; (acknowledged, what is known)
+        # two attempts; (acknowledged, what is known). A switch-off that was asked
+        # for (`requested`) gives up at once on a supply that cannot be reached.
+        def send_off(requested: bool = False) -> tuple[bool, str]:
             sent, cause = False, None
             for _ in range(2):
                 try:
                     self.write(f"OUTP CH{ch},OFF")
                     return True, "acknowledged"
                 except Exception as e:
+                    if requested and isinstance(e, Unreachable):
+                        what = ("OFF was sent but not acknowledged" if sent else
+                                "OFF was not acknowledged and may not have been delivered" if cause else
+                                "OFF was not delivered")
+                        where = "check its indicator" if ch == 3 else "check the front panel"
+                        raise SupplyError(f"switching CH{ch} off failed: the supply could not be reached "
+                                          f"and {what} ({e}). CH{ch} may still be on: {where}") from e
                     # these two come after the command left; others may come before
                     sent = sent or isinstance(e, (NoReply, SupplyError))
                     cause = e
@@ -710,7 +725,7 @@ class SPD3303X:
                     raise SupplyError(f"switching CH3 on could not be confirmed ({e}). CH3 may be on: "
                                       f"check its indicator. OFF was {sent}") from e
             else:
-                acked, sent = send_off()
+                acked, sent = send_off(requested=True)
                 if not acked:
                     raise SupplyError(f"switching CH3 off failed: OFF was {sent}. CH3 may still be on: "
                                       "check its indicator")
@@ -719,10 +734,13 @@ class SPD3303X:
         st = None
         try:
             st = self.status()
-        except Exception:
+        except BaseException as e:
             if on:
                 raise
             # switching off: the mode is unknown, and OFF is sent all the same
+            if not isinstance(e, Exception):  # Ctrl-C: still send it
+                send_off()
+                raise
         if on:
             _known_mode(st)
         known = st is not None and st.tracking in _TRACK_CODE
@@ -731,94 +749,99 @@ class SPD3303X:
             # verified: OUTP CH2,... logs -108 and does nothing while coupled
             raise SupplyError(f"the supply is in {st.tracking} mode: CH1's output switches both "
                               "channels, CH2 cannot be switched on its own")
-        if on:
-            before = st
-            if expect_volts is not None or expect_amps is not None:
-                # BENCH X4: whether the resume moves on a step has not been re-checked.
-                for c in (1, 2) if coupled else (ch,):
-                    if not st.channel(c).timer:
-                        continue
-                    if st.channel(c).output:
-                        raise SupplyError(f"CH{c} has a running timer program, which changes the setpoints, "
-                                          "so the expected values cannot hold: it was left on. Stop the "
-                                          "timer first (timer off, or all off), or switch on without "
-                                          "expected values")
-                    raise SupplyError(f"CH{c} has a paused timer program: switching on resumes it at "
-                                      "another step, so the expected values cannot hold. Stop the timer "
-                                      "first (timer off, or all off), or switch on without expected values")
-            self._check_expected(ch, expect_volts, expect_amps, already_on=st.channel(ch).output)
-            self._switch_on_checks(ch, st)
-            self.energized = True
-            try:
-                # inside the try: the command may have been carried out even if
-                # its *OPC? confirmation fails, so a failure must still send OFF
-                self.write(f"OUTP CH{ch},ON")
-                st = self._await_output((1, 2) if coupled else (ch,), on)
-                # the front panel may have changed a setpoint since the check above
-                self._check_expected(ch, expect_volts, expect_amps)
-                self._switch_on_checks(ch, st)
-            except BaseException as e:
-                if not isinstance(e, Exception):  # Ctrl-C: never leave a half-confirmed switch-on
-                    self._try_write(f"OUTP CH{ch},OFF", attempts=2)
-                    raise
-                tripped = self._ocp_trip_message(ch, before)  # before OFF, which clears the CC flag
-                if self._try_write(f"OUTP CH{ch},OFF", attempts=2):
-                    after = "OFF has been sent"
-                else:
-                    after = "sending OFF also failed"
-                if tripped:
-                    raise SupplyError(f"{tripped}; {after}") from e
-                raise SupplyError(f"switching CH{ch} on failed ({e}); {after}, check the front panel") from e
-        else:
-            acked, sent = send_off()
-            failure = None
-            try:
-                st = self._await_output((1, 2) if coupled else (ch,), False)
-                if not known and ch == 1 and st.tracking in ("series", "parallel"):
-                    st = self._await_output((1, 2), False)
-            except Exception as e:
-                failure = e
-            if not known:
-                if failure is not None and ch == 2:  # still on because CH2 follows CH1?
-                    try:
-                        st = self.status()
-                    except Exception:
-                        pass
-                coupled = st is not None and st.tracking in ("series", "parallel")
-                if coupled and ch == 2:
-                    raise SupplyError(f"the supply is in {st.tracking} mode, where CH1's output switches "
-                                      "both channels: this OFF did nothing. Switch CH1 off") from failure
-            if failure is not None:
-                if acked:
-                    sent = "acknowledged by the supply"
-                raise SupplyError(f"switching CH{ch} off could not be confirmed ({failure}); OFF was "
-                                  f"{sent}; its state is unknown: check the front panel") from failure
-        notes = []
-        if coupled:
-            notes.append(f"{st.tracking} mode: CH1 and CH2 switch together")
-        elif on and st.channel(ch).timer:
-            notes.append(f"CH{ch}'s paused timer program resumed")
-        if not on:
-            notes += [f"CH{c}'s timer program is paused, not stopped: switching the output on again "
-                      "resumes it. Stop it with timer off or all off"
-                      for c in ((1, 2) if coupled else (ch,)) if st.channel(c).timer]
-        note = {"note": "; ".join(notes)} if notes else {}
+        sent_on = False  # OUTP ON has been written
         try:
-            set_v, set_a = self.setpoints(ch)
             if on:
-                ocp = self.ocp(1 if coupled else ch)
-                if ocp < set_a - 1e-9:
-                    note["warning"] = (f"OCP {ocp:g} A is below the {set_a:g} A current limit: at "
-                                       "switch-on the supply's own output capacitance (~1 mF) and any "
-                                       "in the load charge at the current limit, which can trip it. "
-                                       "A soft start (ramp) avoids the surge")
-        except Exception as e:
-            # the switch is done and was checked; only the report failed
-            set_v = set_a = None
-            note["warning"] = (f"CH{ch} is {'on' if on else 'off'} (confirmed), but reading its "
-                               f"setpoints back afterwards failed: {e}")
-        return {"channel": f"CH{ch}", "output": on, "confirmed": True, "set_volts": set_v,
-                "set_amps": set_a, **note, "status": st.to_dict()}
+                before = st
+                if expect_volts is not None or expect_amps is not None:
+                    # BENCH X4: whether the resume moves on a step has not been re-checked.
+                    for c in (1, 2) if coupled else (ch,):
+                        if not st.channel(c).timer:
+                            continue
+                        if st.channel(c).output:
+                            raise SupplyError(f"CH{c} has a running timer program, which changes the setpoints, "
+                                              "so the expected values cannot hold: it was left on. Stop the "
+                                              "timer first (timer off, or all off), or switch on without "
+                                              "expected values")
+                        raise SupplyError(f"CH{c} has a paused timer program: switching on resumes it at "
+                                          "another step, so the expected values cannot hold. Stop the timer "
+                                          "first (timer off, or all off), or switch on without expected values")
+                self._check_expected(ch, expect_volts, expect_amps, already_on=st.channel(ch).output)
+                self._switch_on_checks(ch, st)
+                self.energized = True
+                try:
+                    # inside the try: the command may have been carried out even if
+                    # its *OPC? confirmation fails, so a failure must still send OFF
+                    sent_on = True  # before the write: it may be cut short
+                    self.write(f"OUTP CH{ch},ON")
+                    st = self._await_output((1, 2) if coupled else (ch,), on)
+                    # the front panel may have changed a setpoint since the check above
+                    self._check_expected(ch, expect_volts, expect_amps)
+                    self._switch_on_checks(ch, st)
+                except Exception as e:
+                    tripped = self._ocp_trip_message(ch, before)  # before OFF, which clears the CC flag
+                    if self._try_write(f"OUTP CH{ch},OFF", attempts=2):
+                        after = "OFF has been sent"
+                    else:
+                        after = "sending OFF also failed"
+                    if tripped:
+                        raise SupplyError(f"{tripped}; {after}") from e
+                    raise SupplyError(f"switching CH{ch} on failed ({e}); {after}, check the front panel") from e
+            else:
+                acked, sent = send_off(requested=True)
+                failure = None
+                try:
+                    st = self._await_output((1, 2) if coupled else (ch,), False)
+                    if not known and ch == 1 and st.tracking in ("series", "parallel"):
+                        st = self._await_output((1, 2), False)
+                except Exception as e:
+                    failure = e
+                if not known:
+                    # still on because CH2 follows CH1?
+                    if failure is not None and ch == 2 and not isinstance(failure, Unreachable):
+                        try:
+                            st = self.status()
+                        except Exception:
+                            pass
+                    coupled = st is not None and st.tracking in ("series", "parallel")
+                    if coupled and ch == 2:
+                        raise SupplyError(f"the supply is in {st.tracking} mode, where CH1's output switches "
+                                          "both channels: this OFF did nothing. Switch CH1 off") from failure
+                if failure is not None:
+                    if acked:
+                        sent = "acknowledged by the supply"
+                    raise SupplyError(f"switching CH{ch} off could not be confirmed ({failure}); OFF was "
+                                      f"{sent}; its state is unknown: check the front panel") from failure
+            notes = []
+            if coupled:
+                notes.append(f"{st.tracking} mode: CH1 and CH2 switch together")
+            elif on and st.channel(ch).timer:
+                notes.append(f"CH{ch}'s paused timer program resumed")
+            if not on:
+                notes += [f"CH{c}'s timer program is paused, not stopped: switching the output on again "
+                          "resumes it. Stop it with timer off or all off"
+                          for c in ((1, 2) if coupled else (ch,)) if st.channel(c).timer]
+            note = {"note": "; ".join(notes)} if notes else {}
+            try:
+                set_v, set_a = self.setpoints(ch)
+                if on:
+                    ocp = self.ocp(1 if coupled else ch)
+                    if ocp < set_a - 1e-9:
+                        note["warning"] = (f"OCP {ocp:g} A is below the {set_a:g} A current limit: at "
+                                           "switch-on the supply's own output capacitance (~1 mF) and any "
+                                           "in the load charge at the current limit, which can trip it. "
+                                           "A soft start (ramp) avoids the surge")
+            except Exception as e:
+                # the switch is done and was checked; only the report failed
+                set_v = set_a = None
+                note["warning"] = (f"CH{ch} is {'on' if on else 'off'} (confirmed), but reading its "
+                                   f"setpoints back afterwards failed: {e}")
+            return {"channel": f"CH{ch}", "output": on, "confirmed": True, "set_volts": set_v,
+                    "set_amps": set_a, **note, "status": st.to_dict()}
+        except BaseException as e:  # Ctrl-C at any point after ON: never leave it on
+            if sent_on and not isinstance(e, Exception):
+                self._off_and_confirm(ch, coupled)
+            raise
 
     def _check_expected(self, ch: int, volts: float | None, amps: float | None, *,
                         already_on: bool = False) -> None:
@@ -899,6 +922,8 @@ class SPD3303X:
             st = self.status()
             if st.tracking not in _TRACK_CODE:  # a stray reply, not a status
                 return None
+            # BENCH X9: does a series trip by CH2 read 0xc (no CC flag)? Then this
+            # finds nothing, and the generic "reads off" error is given.
             chans = (1, 2) if st.tracking == "series" else (ch,)
             hits = [c for c in chans if marked(st, c) and not (before is not None and marked(before, c))]
             if not hits:
@@ -928,35 +953,57 @@ class SPD3303X:
 
     def all_off(self) -> dict:
         """Switch every output off; CH1/CH2 are confirmed, CH3 is sent blind.
-        Every command is sent even if an earlier one fails, except over a LAN
-        that cannot be reached at all: then no command is started once
-        ALL_OFF_UNREACHABLE_S have passed, so that the lock is freed for an
-        all-off over another connection."""
-        problems = []
+        Every command is sent even if an earlier one fails, and an OFF that was
+        not acknowledged is sent again once a later command gets through. Only
+        over a LAN that cannot be reached does it give up: after two Unreachable
+        in a row and ALL_OFF_UNREACHABLE_S no further command is started, so
+        that the lock is freed for an all-off over another connection."""
+        problems: dict[str, str] = {}  # by the command or read that failed
+        missed: dict[str, None] = {}  # OFFs not acknowledged (yet), in order
         entered = time.monotonic()
-        unreachable = False  # an Unreachable, with no command answered since
+        unreachable = 0  # Unreachables in a row, with nothing answered since
+        resent = False  # an OFF got through late: the status must be read again
 
         def attempt(what: str) -> bool:
-            if unreachable and time.monotonic() - entered >= ALL_OFF_UNREACHABLE_S:
-                problems.append(f"{what}: not sent, the supply could not be reached")
+            if unreachable >= 2 and time.monotonic() - entered >= ALL_OFF_UNREACHABLE_S:
+                problems.setdefault(what, f"{what}: not sent, the supply could not be reached")
                 return False
             return True
 
-        def send(cmd: str) -> None:  # two attempts, one if the supply is unreachable
+        def send(cmd: str) -> bool:  # two attempts, one if the supply is unreachable
             nonlocal unreachable
+            missed[cmd] = None
             if not attempt(cmd):
-                return
+                return False
             for last in (False, True):
                 try:
                     self.write(cmd)
-                    unreachable = False
-                    return
+                    unreachable = 0
+                    del missed[cmd]
+                    problems.pop(cmd, None)
+                    return True
                 except Exception as e:
-                    unreachable = isinstance(e, Unreachable)  # anything else: a connection was open
-                    if not unreachable and not last:
+                    gone = isinstance(e, Unreachable)
+                    unreachable = unreachable + 1 if gone else 0  # else a connection was open
+                    if not gone and not last:
                         continue
-                    problems.append(f"{cmd}: {e}")
-                    return
+                    problems[cmd] = f"{cmd}: {e}"
+                    return False
+
+        def resend() -> None:  # the supply answers: deliver what did not get through
+            nonlocal resent
+            progress = True
+            while progress:
+                progress = False
+                for cmd in tuple(missed):
+                    if send(cmd):
+                        progress = resent = True
+                    elif unreachable:
+                        return
+
+        def off(cmd: str) -> None:
+            if send(cmd):
+                resend()
 
         def read(what: str, query: "Callable[[], Status]") -> Status | None:
             nonlocal unreachable
@@ -965,39 +1012,59 @@ class SPD3303X:
             try:
                 st = query()
             except Exception as e:
-                unreachable = isinstance(e, Unreachable)
-                problems.append(f"{what}: {e}")
+                unreachable = unreachable + 1 if isinstance(e, Unreachable) else 0
+                problems[what] = f"{what}: {e}"
+                if isinstance(e, SupplyError):  # it answered
+                    resend()
                 return None
-            unreachable = False
+            unreachable = 0
+            resend()
             return st
+
+        def still_on(st: Status) -> bool:
+            return (st.ch1.timer or st.ch2.timer or st.any_output_on
+                    or st.tracking not in _TRACK_CODE)
 
         coupled = False  # unknown: send everything
         try:
             coupled = self.status().tracking in ("series", "parallel")
         except Unreachable:
-            unreachable = True
+            unreachable = 1
         except Exception:
             pass
         for ch in (1, 3) if coupled else (1, 2, 3):  # CH2 is refused (-108) while coupled
-            send(f"OUTP CH{ch},OFF")  # keep going regardless
+            off(f"OUTP CH{ch},OFF")  # keep going regardless
         st = read("confirming", lambda: self._await_output((1, 2), False))
         # Switching off only pauses a timer program; switching on again would
         # resume it (verified). Stop it, so that "off" means off for good.
         timers = [c for c in (1, 2) if st is None or st.channel(c).timer]
         for ch in timers:
-            send(f"TIME CH{ch},OFF")
+            off(f"TIME CH{ch},OFF")
         if timers:
             st = read("confirming the timers stopped", self.status)
-            if st is not None and (st.ch1.timer or st.ch2.timer or st.any_output_on
-                                   or st.tracking not in _TRACK_CODE):
-                problems.append(f"status still reads {st.to_dict()} after stopping the timers")
+            if st is not None and still_on(st):
+                problems["status"] = f"status still reads {st.to_dict()} after stopping the timers"
+        if resent:  # what was read before the late OFFs says nothing about now
+            st = read("confirming again", lambda: self._await_output((1, 2), False))
+            if st is not None and not still_on(st):
+                for what in ("confirming", "confirming the timers stopped", "status"):
+                    problems.pop(what, None)
         if problems:
-            where = ""
+            where = never = ""
             if unreachable:
                 where = (f" The supply cannot be reached over {self.transport.name}; if it is also "
                          "connected another way (USB), switch off through that, or at the front panel.")
-            raise SupplyError("switching everything off was attempted, but: " + "; ".join(problems)
-                              + ". Check the front panel." + where)
+            if missed:
+                names = []
+                for cmd in missed:
+                    kind, _, chan = cmd.split(",")[0].partition(" ")
+                    if kind == "TIME":
+                        names.append(f"{chan}'s timer")
+                    else:
+                        names += ["CH1", "CH2"] if coupled and chan == "CH1" else [chan]
+                never = f". OFF was never acknowledged for: {', '.join(names)}"
+            raise SupplyError("switching everything off was attempted, but: " + "; ".join(problems.values())
+                              + never + ". Check the front panel." + where)
         return {"ch1": False, "ch2": False, "ch3": "sent (unconfirmable)", "status": st.to_dict()}
 
     # ---- modes and memories ---------------------------------------------
