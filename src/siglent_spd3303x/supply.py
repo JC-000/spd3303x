@@ -1253,9 +1253,15 @@ class SPD3303X:
         reaches the load, so very small limits can stop a parallel ramp early.
         The target
         and a required OCP are checked before anything changes, so a LimitError
-        means nothing was sent; switching on goes through output() with all its
+        means nothing was changed; switching on goes through output() with all its
         checks. Returns the step log; on
-        success the output is left on at `volts`. `check` is a stop request,
+        success the output is left on at `volts` (`completed` True). A stop
+        returns `completed` False and `output` False only once the output reads
+        back as off; a stop that cannot be confirmed, and a failure, raise
+        SupplyError. A result can carry `warning` (in current limit at the last
+        step, or the setpoints could not be read back: `set_volts` and
+        `set_amps` are then None) and `note` (`abort_amps` is above the current
+        limit). `check` is a stop request,
         called before the first write, before each step and at least every
         RAMP_CHECK_S s of a step's wait: raising from it stops the soft start,
         with the output switched off if it was already on."""
@@ -1271,7 +1277,8 @@ class SPD3303X:
                 raise SupplyError(f"CH{c} has a paused timer program: stop it before a soft start")
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 1 <= seconds <= max_seconds:
             raise SupplyError(f"seconds must be from 1 to {max_seconds:g}")
-        steps = steps or max(2, min(100, round(seconds)))
+        if steps is None:
+            steps = max(2, min(100, round(seconds)))
         if isinstance(steps, bool) or not isinstance(steps, int) or not 2 <= steps <= 200:
             raise SupplyError("steps must be a whole number from 2 to 200")
         if seconds / steps < 1:
@@ -1284,16 +1291,18 @@ class SPD3303X:
         # the ramp is running slow and stops, so its total time stays bounded
         # (the MCP server's spd_all_off waits for it).
         deadline = time.monotonic() + seconds + RAMP_GRACE_S
-        # Everything that could need an approval, before anything is sent
+        # before the limit checks, so that nobody is asked to approve a ramp that
+        # would then be refused; it only re-selects the selected channel
+        if self.ocp_message_showing():
+            raise SupplyError("the supply shows 'Over current protect!' (every command takes ~2 s until "
+                              "it is cleared, too slow for a soft start): ask the user to press one "
+                              "front-panel arrow key first")
+        # Everything that could need an approval, before anything is changed
         over = _Violations()
         checked = over.check(lambda: self._validated(ch, volts, amps, st))
         self._ocp_requirement(ch, st, over)
         over.done()
         target, limit = checked
-        if self.ocp_message_showing():
-            raise SupplyError("the supply shows 'Over current protect!' (every command takes ~2 s until "
-                              "it is cleared, too slow for a soft start): ask the user to press one "
-                              "front-panel arrow key first")
         if check is not None:
             try:
                 check()
@@ -1316,6 +1325,19 @@ class SPD3303X:
             # as a request that has changed nothing yet.
             raise SupplyError(f"soft start stopped before switching on: {e}. CH{ch} is off, with its "
                               f"setpoints now 0 V and {limit:g} A") from e
+        except BaseException as e:
+            # Ctrl-C while output() was reading back a confirmed switch-on
+            if not isinstance(e, Exception):
+                self._try_write(f"OUTP CH{ch},OFF", attempts=2)
+            raise
+
+        def switch_off() -> tuple[str, str]:
+            try:
+                return self._off_and_confirm(ch, coupled)
+            except BaseException:  # Ctrl-C during the clean-up (it raises no Exception)
+                self._try_write(f"OUTP CH{ch},OFF", attempts=2)
+                raise
+
         dwell = seconds / steps
         log: list[dict] = []
         reason = None
@@ -1360,25 +1382,46 @@ class SPD3303X:
                 if reason:
                     break
         except BaseException as e:  # Ctrl-C included: never leave a half-finished ramp on
-            problems: list[str] = []
-            self._try_write(f"OUTP CH{ch},OFF", problems, attempts=2)
-            if not isinstance(e, Exception):
+            if not isinstance(e, Exception):  # no confirm wait
+                self._try_write(f"OUTP CH{ch},OFF", attempts=2)
                 raise
+            _, text = switch_off()
             what = (f"soft start stopped at step {len(log) + 1} of {steps}: {e}" if isinstance(e, _RampStop)
                     else f"soft start failed at step {len(log) + 1} ({e})")
-            raise SupplyError(f"{what}; "
-                              + ("switching off failed too: check the front panel" if problems
-                                 else f"CH{ch} has been switched off")) from e
+            raise SupplyError(f"{what}; {text}") from e
+        # in parallel mode the two channels' limits add up
+        ceiling = 2 * limit if st.tracking == "parallel" else limit
+        note = {}
+        if abort_amps is not None and abort_amps > ceiling:
+            note = {"note": f"abort_amps {abort_amps:g} A is above the {ceiling:g} A current limit, so it "
+                            "could not have stopped this ramp"}
         if reason:
-            problems = []
-            self._try_write(f"OUTP CH{ch},OFF", problems, attempts=2)
-            return {"channel": f"CH{ch}", "completed": False,
-                    "stopped": reason + ("; switching off failed: check the front panel" if problems
-                                         else f"; CH{ch} has been switched off"),
-                    "log": log}
-        set_v, set_a = self.setpoints(ch)
+            state, text = switch_off()
+            if state != "off":
+                last = log[-1]
+                raise SupplyError(f"soft start stopped: {reason}; {text}. {len(log)} steps were logged, "
+                                  f"the last at {last['set_volts']:g} V, {last['amps']:g} A")
+            if abort_amps is not None and log[-1]["amps"] > abort_amps:
+                note = {}  # it read above the limit and the abort level: do not say it could not
+            return {"channel": f"CH{ch}", "completed": False, "output": False,
+                    "stopped": f"{reason}; {text}", **note, "log": log}
+        warnings = []
+        if cc_run:
+            warnings.append(f"CH{ch} was in current limit at the last step: the load may want more than "
+                            f"the {ceiling:g} A limit")
+        try:
+            set_v, set_a = self.setpoints(ch)
+        except Exception as e:
+            # the ramp is done; only the report failed
+            set_v = set_a = None
+            warnings.append(f"CH{ch} is ON at {target:g} V (the ramp completed), but reading its setpoints "
+                            f"back failed: {e}")
+        except BaseException:  # Ctrl-C
+            self._try_write(f"OUTP CH{ch},OFF", attempts=2)
+            raise
         return {"channel": f"CH{ch}", "completed": True, "output": True, "set_volts": set_v,
-                "set_amps": set_a, "log": log}
+                "set_amps": set_a, **({"warning": "; ".join(warnings)} if warnings else {}), **note,
+                "log": log}
 
     # ---- over-current protection (undocumented, verified) -----------------
 
@@ -1492,9 +1535,20 @@ class SPD3303X:
     def timer(self, ch: int, on: bool) -> dict:
         """Start or stop a channel's timer program. Starting it switches the
         output on by itself, so every step is checked against the limits first.
-        Stopping it switches the output off. Independent mode only."""
+        Stopping it switches the output off: TIME and OUTP OFF, sent again once
+        if the status still reads on. Independent mode only."""
         _channel(ch)
-        st = self.status()
+        try:
+            st = self.status()
+        except Exception as e:
+            if on:
+                raise
+            # a stop must still send OFF when the status cannot be read
+            state, text = self._off_and_confirm(ch, timer=True)
+            if state != "off":
+                raise SupplyError(f"stopping CH{ch}'s timer: {text}") from e
+            return {"channel": f"CH{ch}", "timer": False, "output": False, "status": None,
+                    "warning": f"the status could not be read before stopping ({e}); {text}"}
         steps = None
         if on:
             if st.tracking != "independent":
@@ -1508,40 +1562,62 @@ class SPD3303X:
             over.done()
             self.energized = True
 
-        def stop(reason: str, cause: Exception | None = None):
-            problems: list[str] = []
-            self._try_write(f"TIME CH{ch},OFF", problems, attempts=2)
-            self._try_write(f"OUTP CH{ch},OFF", problems, attempts=2)
-            after = f"stopping it failed too ({'; '.join(problems)})" if problems else \
-                f"the timer and CH{ch} have been switched off"
-            raise SupplyError(f"{reason}; {after}, check the front panel") from cause
+        class Final(SupplyError):
+            """An error that already says what was done: not to be handled again."""
 
+        sent_off = False  # by interrupted(), in full: stop() and the handler below both call it
+
+        def interrupted() -> None:  # Ctrl-C: OFF, with no wait for confirmation
+            nonlocal sent_off
+            if sent_off:
+                return
+            self._try_write(f"TIME CH{ch},OFF", attempts=2)
+            self._try_write(f"OUTP CH{ch},OFF", attempts=2)
+            sent_off = True
+
+        def stop(reason: str, cause: Exception | None = None):
+            try:
+                _, text = self._off_and_confirm(ch, timer=True)
+            except BaseException:  # it raises no Exception; also covers a call from a handler
+                interrupted()
+                raise
+            raise Final(f"{reason}; {text}") from cause
+
+        if not on:
+            try:
+                state, text = self._off_and_confirm(ch, st.tracking != "independent", timer=True)
+            except BaseException:  # it raises no Exception
+                interrupted()
+                raise
+            if state != "off":
+                raise SupplyError(f"stopping CH{ch}'s timer: {text}")
+            try:
+                status = self.status().to_dict()
+            except Exception:
+                status = None  # the output and timer were already read back as off
+            return {"channel": f"CH{ch}", "timer": False, "output": False, "status": status,
+                    "note": text}
         try:
-            self.write(f"TIME CH{ch},{'ON' if on else 'OFF'}")
+            self.write(f"TIME CH{ch},ON")
             deadline = time.monotonic() + self.confirm_s
             while True:
                 st = self.status()
                 cs = st.channel(ch)
-                if (cs.timer and cs.output) if on else not (cs.timer or cs.output):
+                if cs.timer and cs.output:
                     break
                 if time.monotonic() > deadline:
-                    if on:
-                        stop(f"CH{ch}'s timer did not start (status {st.to_dict()})")
-                    raise SupplyError(f"CH{ch}'s timer or output still reads on after stopping it "
-                                      f"(status {st.to_dict()}): check the front panel")
+                    stop(f"CH{ch}'s timer did not start (status {st.to_dict()})")
                 time.sleep(0.1)
-            if on:
-                self._check_timer_steps(ch)  # the front panel may have changed a step since the check
-        except SupplyError as e:
-            if on and "check the front panel" not in str(e):
-                stop(str(e), e)
+            self._check_timer_steps(ch)  # the front panel may have changed a step since the check
+        except Final:
             raise
         except Exception as e:
-            if on:
-                stop(f"starting CH{ch}'s timer could not be confirmed ({e})", e)
-            raise SupplyError(f"stopping CH{ch}'s timer could not be confirmed ({e}): check the "
-                              "front panel") from e
-        return {"channel": f"CH{ch}", "timer": on, "output": st.channel(ch).output,
+            stop(str(e) if isinstance(e, SupplyError)
+                 else f"starting CH{ch}'s timer could not be confirmed ({e})", e)
+        except BaseException:
+            interrupted()
+            raise
+        return {"channel": f"CH{ch}", "timer": True, "output": st.channel(ch).output,
                 **({"steps": steps} if steps else {}), "status": st.to_dict()}
 
     # ---- front panel ------------------------------------------------------
