@@ -42,13 +42,38 @@ with a low default for projects that have none.
 
 If a request goes over the cap, the server asks **you** before doing anything,
 through MCP elicitation: Claude Code shows a prompt that Claude itself cannot
-answer. This covers:
+answer. How it travels depends on the MCP protocol version the client and server
+agree on, and you see the same prompt either way:
+- up to 2025-11-25 the server sends the question while the tool call waits;
+- from 2026-07-28 the server may not send requests. The call returns the
+  question, and the client asks you and makes the same call again with your
+  answer. The server keeps what it asked in a sealed token that the client
+  carries back. It cannot be read or altered, fits only that tool with the same
+  arguments, and counts once. What you approve is what the prompt said, even if
+  the supply changed meanwhile; if more is needed by then, you are asked again.
+  Answer within 10 minutes: after that, or if the server restarted, the answer is
+  refused, nothing changes on the supply, and the request has to be made again.
+
+The server asks for:
 - a setpoint above the cap;
 - a switch-on whose setpoints are above it;
 - a timer step above it, whether being stored or found in a program that is
   about to run;
 - CH3 when it is disabled.
-- **Decline**, or close the prompt, and nothing changes.
+
+One request asks at most four times. If it is still over the cap after the
+fourth approval, it fails. Approvals already given in a request stay in force
+even when it then fails; `spd_status` shows them.
+
+- **Decline**, or close the prompt, and nothing changes on the supply. A request
+  never writes to the supply before its question. Only a JSON `true` approves; an
+  answer the server cannot read is not an approval, and the request has to be
+  made again.
+- **`spd_all_off` cancels open prompts.** A yes to a question asked before it
+  grants nothing and runs nothing. Only this server's own `spd_all_off` does
+  this: `spd3303x alloff`, the front panel and another session's server do not.
+  Nor does switching one output off: a yes to "switch CHn on" still switches it
+  on.
 - **Approve**, and the cap rises only as far as that request needs, for only the
   channels it named. A request that breaks several caps, such as volts and amps
   together, is one prompt. In series mode the prompt also says what the output
@@ -73,6 +98,12 @@ answer. This covers:
 - **Where to see it:** `spd_status` shows `cap` (this project's settings) and
   `overrides` (approvals in force).
 - **No prompt, no change:** a client that cannot show the prompt gets a refusal.
+  It names the settings in the way, each with the value this request needs it
+  to be at least, says that only you can raise the project's
+  cap (for a required OCP, it first says to set OCP at or below the required
+  level with `spd_ocp`), points to the [command](mcp-tools.md#caps-per-project) to run in your own
+  terminal, and tells Claude not to run it. A client that says it can show prompts but then fails to
+  may report its own error instead; nothing changes then either.
   The hardware maximums are never offered.
 
 Claude Code hooks can answer elicitation prompts automatically. Do not add one
@@ -137,9 +168,13 @@ This is a speed bump, not a lock: see [below](#what-this-does-not-protect-agains
     resumes it. So a switch-on of a channel with a paused program checks the
     program's steps too.
 - **Soft start** (`ramp`, `spd_ramp`, `spd3303x ramp`):
-  - The target is checked against the limits before anything changes. The
-    channel is set to 0 V with the current limit and switched on through the
-    same checks as any switch-on, including a required OCP.
+  - The target and a required OCP are checked before anything changes (one
+    approval prompt if both are in the way), and a paused timer program on the
+    channel (on either channel in series or parallel mode) is refused. The
+    channel is then set to 0 V with the current limit and switched on through
+    the same checks as any switch-on. If one of them fails by then (a change at
+    the front panel), the ramp stops with the output off and says so; it does
+    not prompt.
   - The voltage then rises in equal steps (at least 1 s each), measured at
     the end of each step. It stops and switches the output off if the current
     passes `abort_amps`, if the channel sits in its current limit at two steps

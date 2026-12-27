@@ -41,8 +41,17 @@ claude mcp add spd3303x -s local \
 Add `-e SPD3303X_MAX_OCP=3.3` (or per channel, `SPD3303X_CH1_MAX_OCP`) to
 require over-current protection at or below that before any switch-on.
 
-Anything above the cap needs your approval at the time; see
-[safety.md](safety.md#caps-per-project-and-approving-more). `claude mcp list`,
+The local entry replaces the user-scope one; their `-e` settings are not
+combined. So give it every `SPD3303X_*` setting the project needs, including the
+serial or host, an OCP requirement and `SPD3303X_CH3_ENABLED=0`. To change a
+local entry that already exists, remove it first with
+`claude mcp remove spd3303x -s local`, then add it again.
+
+Anything above the cap needs your approval at the time, through a prompt your
+client shows (MCP elicitation, on protocol 2025-11-25 and 2026-07-28); see
+[safety.md](safety.md#caps-per-project-and-approving-more). With a client that
+cannot show it, the request is refused, and running the command above yourself,
+then reconnecting with `/mcp`, is the way to raise the cap. `claude mcp list`,
 run from the project's directory, shows which server applies. Expect a warning
 about the name collision: the two entries differ on purpose.
 
@@ -84,7 +93,7 @@ error goes to stderr, which the client shows as a failed server.
 | `spd_tracking` | `mode` | Independent / series / parallel; refused while CH1 or CH2 is on or a timer is paused; ends any approvals | destructive |
 | `spd_save` | `slot` 1-5 | Stores setpoints, OCP, timer steps and the mode in memory, overwriting the slot | destructive |
 | `spd_recall` | `slot` 1-5 | Loads setpoints, OCP, timer steps and the mode; refused while an output is on; warns about limits; a mode change ends approvals | destructive |
-| `spd_all_off` | none | Switches CH1, CH2 and CH3 off; stops timer programs; confirms CH1 and CH2; ends any approvals | not destructive |
+| `spd_all_off` | none | Switches CH1, CH2 and CH3 off; stops timer programs; confirms CH1 and CH2; ends any approvals and cancels open prompts | not destructive |
 | `spd_errors` | none | Drains the SCPI error queue | not destructive |
 
 Tools that can power the load or overwrite stored settings carry

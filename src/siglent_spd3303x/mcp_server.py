@@ -7,11 +7,21 @@ Limits from the environment are this project's cap. A setpoint or switch-on
 above the cap is put to the user through MCP elicitation, a prompt the client
 shows the user and Claude cannot answer. An approval raises the cap only as far
 as the request needed, and lasts until CH1 and CH2 have been on and are all off
-again (or until spd_all_off). A client that cannot elicit gets a refusal.
+again (or until spd_all_off, which also cancels any question still open). A
+client that cannot elicit gets a refusal.
+
+How the prompt travels depends on the negotiated protocol. Up to 2025-11-25 the
+server sends elicitation/create while the tool call waits. From 2026-07-28 it
+may not send requests: the call returns an InputRequiredResult, and the client
+asks the user and makes the same call again with the answer. What was asked
+rides along in request_state, which the SDK seals and checks.
 """
 
 from __future__ import annotations
 
+import json
+import os
+import secrets
 import sys
 import threading
 import time
@@ -19,17 +29,27 @@ from contextlib import contextmanager
 from typing import Callable, Literal
 
 import anyio
+from mcp.server.elicitation import render_elicitation_schema
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
-from pydantic import BaseModel, Field
+from mcp.server.request_state import RequestStateSecurity
+from mcp.shared.exceptions import MCPError
+from mcp.types import (CallToolResult, ElicitRequest, ElicitRequestFormParams, ElicitResult,
+                       InputRequiredResult, TextContent, ToolAnnotations)
+from mcp_types.version import is_version_at_least
+from pydantic import BaseModel, Field, ValidationError
 
 from .firmware import FirmwareCheckError, compare, fetch_page
-from .supply import SPD3303X, Limits, LimitError, SupplyError, connect, summarize
+from .supply import (HW_MAX_AMPS, HW_MAX_VOLTS, SPD3303X, Limits, LimitError, SupplyError, connect,
+                     summarize)
 from .transport import TransportError
+
+# How long a 2026-07-28 question can be answered.
+APPROVAL_TTL_S = 600
 
 mcp = MCPServer(
     "spd3303x",
+    request_state_security=RequestStateSecurity.ephemeral(ttl=APPROVAL_TTL_S),
     instructions=(
         "Controls a Siglent SPD3303X bench DC power supply. CH1 and CH2 are programmable "
         "(0-32 V, 0-3.2 A); CH3 is a fixed 2.5/3.3/5 V output chosen by a front-panel switch, "
@@ -85,19 +105,30 @@ _lock = threading.Lock()
 _overrides: dict = {}
 _overrides_mode: str | None = None
 _live = False
+# Changed by spd_all_off. A question asked, or an answer to it not yet acted
+# on, is dead once this has moved. Compared under _lock.
+_epoch = 0
 
 
 def _effective_limits() -> Limits:
     return Limits.from_env().raised(_overrides)
 
 
-def _grant(raises: dict, tracking: str | None) -> None:
+def _cancelled() -> ToolError:
+    return ToolError("this request was cancelled by spd_all_off, which ran after it was made: nothing "
+                     "was approved or run for it. Make the request again if it is still wanted.")
+
+
+def _grant(raises: dict, tracking: str | None, epoch: int) -> None:
     """Add an approval, worked out in tracking mode `tracking`. Approvals from
     another mode are dropped first: in series mode a CH1 voltage approval
     means twice that across the output, in independent mode it does not.
+    Refused if spd_all_off has run since the question (`epoch`).
     Called in a worker thread: it waits for _lock."""
     global _overrides_mode
     with _lock:
+        if epoch != _epoch:
+            raise _cancelled()
         if tracking != _overrides_mode:
             _clear_overrides()
         _overrides_mode = tracking
@@ -135,6 +166,12 @@ def _clear_overrides() -> None:
     _overrides_mode = None
     _live = False
 
+
+def _cancel_questions() -> None:
+    global _epoch
+    _epoch += 1
+
+
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 SAFE_CHANGE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 POWERS_LOAD = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
@@ -164,6 +201,7 @@ def supply(limits: Limits | None = None, once: dict | None = None, wait_s: float
                     except Exception:
                         pass
                 e.tracking = psu.last_tracking
+                e.epoch = _epoch
                 raise
             finally:
                 _expire_overrides(psu)
@@ -179,47 +217,231 @@ def supply(limits: Limits | None = None, once: dict | None = None, wait_s: float
 
 
 class Approval(BaseModel):
-    allow: bool = Field(description="Allow going above this project's cap")
+    # strict: only a JSON true allows, not "yes" or 1
+    allow: bool = Field(strict=True, description="Allow going above this project's cap")
 
 
-def _run(action: Callable[[SPD3303X], dict], once: dict | None = None) -> dict:
+def _run(action: Callable[[SPD3303X], dict], once: dict | None = None, epoch: int | None = None) -> dict:
+    """`epoch`: set once the request has asked the user something."""
     with supply(once=once) as psu:
+        if epoch is not None and epoch != _epoch:  # under _lock: no gap before the action
+            raise _cancelled()
         return action(psu)
 
 
+MAX_ASKS = 4  # questions one request may put to the user
+# The first protocol revision that forbids server-initiated requests.
+_INPUT_REQUIRED_VERSION = "2026-07-28"
+_ANSWER_KEY = "approval"
+# Questions returned in an InputRequiredResult and not yet answered (id -> when
+# asked), so that each answer counts once. Only touched on the event loop. An
+# answer is not tied to the connection that was asked: fine over stdio (one
+# client per process), but revisit before serving HTTP.
+_pending: dict[str, float] = {}
+
+
+def _question(request: str, e: LimitError, lasting: bool) -> str:
+    cap = Limits.from_env()
+    how_long = ("The approval lasts until the outputs have been switched on and are all off "
+                "again." if lasting else "This only stores it: starting the program will ask "
+                "again.")
+    need = "".join(f", CH{c} OCP at or below {v:g} A" for c, v in ((1, cap.ch1_ocp), (2, cap.ch2_ocp))
+                   if v is not None)
+    return (f"spd3303x: {request}\n\n{e}. That is outside this project's cap "
+            f"(CH1 {cap.ch1_volts:g} V / {cap.ch1_amps:g} A, CH2 {cap.ch2_volts:g} V / "
+            f"{cap.ch2_amps:g} A{need}). Allow it? {how_long}")
+
+
+def _not_approved(why: str) -> ToolError:
+    return ToolError(f"{why}: above this project's cap, and the user did not approve it")
+
+
+def _unchanged() -> str:
+    """What a refusal may claim: a request never writes to the supply before its
+    question, but an approval given earlier stays in force."""
+    text = "nothing was changed on the supply"
+    if _overrides:
+        text += " (approvals already given still apply: see 'overrides' in spd_status)"
+    return text
+
+
+def _settings_in_the_way(raises: dict) -> str:
+    """The SPD3303X_* settings that would have to be raised for `raises`, each
+    with the value this request needs it to be at least."""
+    cap = Limits.from_env()
+    needed: dict[str, float | None] = {}  # ordered, without repeats; None: an on/off setting
+
+    def add(channel: int, what: str, value: float) -> None:
+        own = f"SPD3303X_CH{channel}_MAX_{what}"  # takes precedence over the shared one
+        name = own if os.environ.get(own) else f"SPD3303X_MAX_{what}"
+        needed[name] = max(value, needed.get(name) or 0.0)
+
+    for key, value in raises.items():
+        if key == "ch3_enabled":
+            needed["SPD3303X_CH3_ENABLED"] = None
+        elif key in ("series_total", "parallel_total"):
+            # the combined output is bounded by either channel's own limit
+            what, limit, hw = (("VOLTS", cap.volts, HW_MAX_VOLTS) if key == "series_total"
+                               else ("AMPS", cap.amps, HW_MAX_AMPS))
+            for channel in (1, 2):
+                if limit(channel) < min(value, hw):
+                    add(channel, what, min(value, hw))
+        elif getattr(cap, key) is not None and getattr(cap, key) < value:  # ch1_volts, ch2_amps, ch1_ocp, ...
+            add(int(key[2]), key.rsplit("_", 1)[1].upper(), value)
+    return ", ".join(name if value is None else
+                     f"{name} (this request needs at least {value:g} {'V' if name.endswith('VOLTS') else 'A'})"
+                     for name, value in needed.items())
+
+
+def _unreadable(why: str, detail: str) -> ToolError:
+    return ToolError(f"{why}: above this project's cap. The answer to the approval prompt could not "
+                     f"be read ({detail}), so it is not an approval, and {_unchanged()}. The approval "
+                     "form's 'allow' must be a JSON true or false. Make the request again to be asked again; if "
+                     "this happens again, the client is sending something else, so stop retrying and tell the user.")
+
+
+def _could_not_ask(why: str, raises: dict, error: object) -> ToolError:
+    """The refusal when there is no answer to go by. Claude reads it and passes
+    it on, so it says what the user can do and that Claude must not."""
+    ocp = ("For the required OCP the usual remedy is to set OCP at or below the required level with "
+           "spd_ocp and ask again; loosening the requirement is the user's decision. "
+           if any(key.endswith("_ocp") for key in raises) else "")
+    return ToolError(
+        f"{why}: above this project's cap, and the client could not ask the user to approve it "
+        f"({error}), so it is refused and {_unchanged()}. In the way: "
+        f"{_settings_in_the_way(raises)}. {ocp}Only the user can raise this project's cap, in their own "
+        "terminal, by giving this project its own local-scope spd3303x entry (claude mcp add "
+        "spd3303x -s local ...) and reconnecting with /mcp. That entry replaces the user-scope one, "
+        "so it must repeat every other SPD3303X_* setting the project needs (serial or host, OCP "
+        "requirement, CH3 lock); an existing local entry has to be removed first (claude mcp remove "
+        "spd3303x -s local). The full command is in docs/mcp-tools.md under \"Caps per project\". "
+        "Claude must not run these commands or change the cap by any other route.")
+
+
+async def _allow(raises: dict, tracking: str | None, lasting: bool, once: dict, epoch: int) -> None:
+    """Apply an approval: for as long as approvals last, or for this call only."""
+    if lasting:
+        await anyio.to_thread.run_sync(_grant, raises, tracking, epoch)  # not on the event loop
+        return
+    if epoch != _epoch:  # _run checks again under _lock
+        raise _cancelled()
+    for key, value in raises.items():
+        once[key] = (once.get(key) or value) if key == "ch3_enabled" else max(once.get(key, 0.0), value)
+
+
+def _ask_by_result(ctx: Context, message: str, record: dict) -> InputRequiredResult:
+    """Ask the 2026-07-28 way: hand the question to the client, which makes the
+    call again with the answer. `record` is what the question was about; the
+    SDK seals it and binds it to this tool and these arguments."""
+    caps = ctx.client_capabilities
+    form = caps.elicitation if caps is not None else None
+    # A bare `elicitation: {}` means form support; url-only does not.
+    if form is None or (form.form is None and form.url is not None):
+        # ask anyway and the client fails the call itself, without our text
+        raise _could_not_ask(record["why"], record["raises"], "the client did not declare form elicitation")
+    now = time.monotonic()
+    for old in [i for i, asked_at in _pending.items() if now - asked_at > APPROVAL_TTL_S]:
+        del _pending[old]  # its request_state has expired
+    record["id"] = secrets.token_hex(16)
+    _pending[record["id"]] = now
+    params = ElicitRequestFormParams(message=message, requested_schema=render_elicitation_schema(Approval))
+    return InputRequiredResult(input_requests={_ANSWER_KEY: ElicitRequest(params=params)},
+                               request_state=json.dumps(record))
+
+
+def _read_answer(ctx: Context) -> dict:
+    """On a retry: the record of the question, if the user said yes to it.
+    Anything else is refused. The SDK has already rejected a request_state
+    that is forged, expired, from before a restart, or for another call."""
+    unusable = ToolError("this approval answer does not belong to a question the server is waiting "
+                         f"on, so it is ignored and {_unchanged()}. Make the request again to be "
+                         "asked again.")
+    if ctx.request_state is None:  # the SDK passes answers that carry no state
+        raise unusable
+    try:
+        record = json.loads(ctx.request_state)
+        del _pending[record["id"]]
+    except (ValueError, TypeError, KeyError):
+        raise unusable from None
+    answer = (ctx.input_responses or {}).get(_ANSWER_KEY)
+    if not isinstance(answer, ElicitResult):
+        raise _unreadable(record["why"], "no answer came back")
+    if answer.action != "accept":
+        raise _not_approved(record["why"])
+    try:
+        allow = Approval.model_validate(answer.content).allow
+    except ValidationError:
+        raise _unreadable(record["why"], "it did not match the approval form") from None
+    if not allow:
+        raise _not_approved(record["why"])
+    return record
+
+
 async def _with_approval(ctx: Context, request: str, action: Callable[[SPD3303X], dict],
-                         lasting: bool = True) -> dict:
+                         lasting: bool = True) -> dict | InputRequiredResult:
     """Run `action`; if it is over the cap, ask the user (not Claude) to allow
     it, and on approval raise the cap as far as needed and run it again.
     lasting=False approves this one call only (storing a timer step powers
-    nothing: starting the program asks again)."""
+    nothing: starting the program asks again).
+
+    From protocol 2026-07-28 asking ends this call with an InputRequiredResult,
+    and the answer arrives in a new call that starts here again. What it grants
+    is what the question described, taken from the sealed record, never from
+    the state of the supply at retry time.
+
+    At most MAX_ASKS questions; after the last approval the action still runs
+    once. If it is then still over the cap the request fails, and approvals
+    already given stay, as for any other request that fails after one."""
+    version = ctx.protocol_version
+    by_result = version is not None and is_version_at_least(version, _INPUT_REQUIRED_VERSION)
     once: dict = {}
-    for _ in range(4):
+    asked = 0
+    epoch = None  # _epoch when the last question was worked out
+    if by_result and (ctx.request_state is not None or ctx.input_responses is not None):
+        record = _read_answer(ctx)
+        once, asked, epoch = record["once"], record["asks"], record["epoch"]
+        await _allow(record["raises"], record["tracking"], lasting, once, epoch)
+    while True:
         try:
-            return await anyio.to_thread.run_sync(_run, action, once)
+            return await anyio.to_thread.run_sync(_run, action, once, epoch)
         except LimitError as e:
-            cap = Limits.from_env()
-            how_long = ("The approval lasts until the outputs have been switched on and are all off "
-                        "again." if lasting else "This only stores it: starting the program will ask "
-                        "again.")
-            need = "".join(f", CH{c} OCP at or below {v:g} A" for c, v in ((1, cap.ch1_ocp), (2, cap.ch2_ocp))
-                           if v is not None)
-            message = (f"spd3303x: {request}\n\n{e}. That is outside this project's cap "
-                       f"(CH1 {cap.ch1_volts:g} V / {cap.ch1_amps:g} A, CH2 {cap.ch2_volts:g} V / "
-                       f"{cap.ch2_amps:g} A{need}). Allow it? {how_long}")
+            if asked >= MAX_ASKS:
+                raise ToolError(f"{e}: still above the cap after {MAX_ASKS} approvals, so it is refused and "
+                                f"{_unchanged()}") from e
+            epoch = e.epoch
+            message = _question(request, e, lasting)
+            asked += 1
+            if by_result:
+                return _ask_by_result(ctx, message, {"why": str(e), "raises": e.raises,
+                                                     "tracking": e.tracking, "once": once, "asks": asked,
+                                                     "epoch": epoch})
             try:
                 answer = await ctx.elicit(message, Approval)
+            except ValueError as err:  # the SDK: an answer came, but not one it can read
+                raise _unreadable(str(e), "it did not match the approval form") from err
             except Exception as err:
-                raise ToolError(f"{e}: above this project's cap, and the client could not ask the "
-                                f"user to approve it ({err}), so it is refused") from err
+                raise _could_not_ask(str(e), e.raises, err) from err
             if answer.action != "accept" or not answer.data.allow:
-                raise ToolError(f"{e}: above this project's cap, and the user did not approve it")
-            if lasting:
-                await anyio.to_thread.run_sync(_grant, e.raises, e.tracking)  # not on the event loop
-            else:
-                for key, value in e.raises.items():
-                    once[key] = (once.get(key) or value) if key == "ch3_enabled" else max(once.get(key, 0.0), value)
-    raise ToolError("still above the cap after approval; nothing more was changed")
+                raise _not_approved(str(e))
+            await _allow(e.raises, e.tracking, lasting, once, epoch)
+
+
+async def _explain_rejected_state(ctx, call_next):
+    """The SDK refuses a request_state it cannot verify before any tool runs,
+    with a bare protocol error. Say what that means for a tool call."""
+    try:
+        return await call_next(ctx)
+    except MCPError as e:
+        if ctx.method != "tools/call" or (e.data or {}) != {"reason": "invalid_request_state"}:
+            raise
+        unchanged = _unchanged()
+        text = (f"The approval could not be used: it expired (a prompt is good for {APPROVAL_TTL_S // 60} "
+                "minutes), the server restarted, or the answer was for a different request. "
+                f"{unchanged[0].upper()}{unchanged[1:]}. Make the request again to be asked again.")
+        return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
+
+
+mcp.middleware.insert(0, _explain_rejected_state)  # outside the SDK's request_state check
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -294,7 +516,7 @@ def spd_measure(channel: Literal[1, 2], count: int = 1, interval_s: float = 0.0,
 
 @mcp.tool(annotations=POWERS_LOAD)
 async def spd_set(channel: Literal[1, 2], ctx: Context, volts: float | None = None,
-                  amps: float | None = None) -> dict:
+                  amps: float | None = None) -> dict | InputRequiredResult:
     """Set the voltage and/or current-limit setpoint of CH1 or CH2; omitted ones
     are left alone. Both are checked against the limits before either is sent,
     and each is read back. Above this project's cap the user is asked directly
@@ -318,7 +540,7 @@ async def spd_set(channel: Literal[1, 2], ctx: Context, volts: float | None = No
 
 @mcp.tool(annotations=POWERS_LOAD)
 async def spd_output(channel: Literal[1, 2, 3], on: bool, ctx: Context,
-                     expect_volts: float | None = None, expect_amps: float | None = None) -> dict:
+                     expect_volts: float | None = None, expect_amps: float | None = None) -> dict | InputRequiredResult:
     """Switch an output on or off. When switching CH1 or CH2 on, pass
     expect_volts and expect_amps: the setpoints you set or the user confirmed.
     The switch-on is refused (or undone) unless the live setpoints match them,
@@ -346,7 +568,7 @@ RAMP_MAX_S = 60
 
 @mcp.tool(annotations=POWERS_LOAD)
 async def spd_ramp(channel: Literal[1, 2], volts: float, amps: float, seconds: float, ctx: Context,
-                   abort_amps: float | None = None, steps: int | None = None) -> dict:
+                   abort_amps: float | None = None, steps: int | None = None) -> dict | InputRequiredResult:
     """Soft start: switch CH1 or CH2 on at 0 V with current limit `amps`, then
     raise the voltage to `volts` in equal steps over `seconds` (1-60; about
     one step a second unless `steps` is given), measuring at each step. Use it
@@ -356,7 +578,7 @@ async def spd_ramp(channel: Literal[1, 2], volts: float, amps: float, seconds: f
     output off if the current exceeds `abort_amps`, if the channel sits in its
     current limit at two steps in a row, or if the output goes off (an OCP
     trip). On success the output is left on at `volts`. The output must be off
-    first. Checked like spd_set plus spd_output (above this project's cap the
+    first, with no paused timer program. Checked like spd_set plus spd_output (above this project's cap the
     user is asked directly). The reply has the step log (set and measured
     volts, amps, CV/CC). In series or parallel mode ramp CH1; `volts` and
     `amps` are per channel (series: the output gets twice `volts`). Refused
@@ -377,14 +599,25 @@ async def spd_ramp(channel: Literal[1, 2], volts: float, amps: float, seconds: f
 def spd_all_off() -> dict:
     """Switch CH1, CH2 and CH3 off, stop any timer program (which would
     otherwise resume at the next switch-on), and confirm CH1 and CH2 read off.
-    Ends any approvals above the cap."""
+    Ends any approvals above the cap, and cancels any approval prompt still
+    open: a later yes to it grants and runs nothing."""
+    _cancel_questions()  # at once, not after waiting for the supply
+    ended = False
     try:
         # turning off needs no limits, so a bad setting cannot block it; wait
         # longer than other calls for one in progress (a LAN reconnect) to end
         with supply(Limits(), wait_s=90) as psu:
-            result = psu.all_off()
+            try:
+                result = psu.all_off()
+            finally:
+                # under _lock; again, for questions asked while this waited
+                _cancel_questions()
+                _clear_overrides()
+                ended = True
     finally:
-        _clear_overrides()
+        if not ended:  # the supply could not be had
+            _cancel_questions()  # including those asked while this waited
+            _clear_overrides()
     if result is not None:
         result["overrides"] = "cleared"
     return result
@@ -433,7 +666,7 @@ def spd_recall(slot: Literal[1, 2, 3, 4, 5]) -> dict:
 
 
 @mcp.tool(annotations=SAFE_CHANGE)
-async def spd_ocp(channel: Literal[1, 2], amps: float, ctx: Context) -> dict:
+async def spd_ocp(channel: Literal[1, 2], amps: float, ctx: Context) -> dict | InputRequiredResult:
     """Set CH1's or CH2's over-current protection: the supply switches the
     output off itself when the current reaches `amps` (0.001-3.5 A; 3.5 A, the
     default, is above the 3.2 A maximum and never trips). Independent of this
@@ -468,7 +701,7 @@ def spd_timer_get(channel: Literal[1, 2]) -> dict:
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True,
                                       openWorldHint=False))
 async def spd_timer_set(channel: Literal[1, 2], step: Literal[1, 2, 3, 4, 5], volts: float, amps: float,
-                        seconds: int, ctx: Context) -> dict:
+                        seconds: int, ctx: Context) -> dict | InputRequiredResult:
     """Store one step of CH1's or CH2's timer program, overwriting it: the
     voltage and current limit to apply, and for how long (whole seconds,
     0-10000). Steps run in order when the timer starts; give unused steps 0 s.
@@ -482,7 +715,7 @@ async def spd_timer_set(channel: Literal[1, 2], step: Literal[1, 2, 3, 4, 5], vo
 
 
 @mcp.tool(annotations=POWERS_LOAD)
-async def spd_timer(channel: Literal[1, 2], on: bool, ctx: Context) -> dict:
+async def spd_timer(channel: Literal[1, 2], on: bool, ctx: Context) -> dict | InputRequiredResult:
     """Start or stop CH1's or CH2's timer program. Starting switches the output
     on by itself and steps through the program, then switches it off at the
     end: confirm with the user what is wired, as for spd_output. Every step is

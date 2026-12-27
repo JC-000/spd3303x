@@ -854,8 +854,9 @@ class SPD3303X:
         or more; there CH1's reading also includes up to ~20 mA that never
         reaches the load, so very small limits can stop a parallel ramp early.
         The target
-        is checked against the limits before anything changes, and switching on
-        goes through output() with all its checks. Returns the step log; on
+        and a required OCP are checked before anything changes, so a LimitError
+        means nothing was sent; switching on goes through output() with all its
+        checks. Returns the step log; on
         success the output is left on at `volts`."""
         _channel(ch)
         st = self.status()
@@ -864,8 +865,9 @@ class SPD3303X:
             raise SupplyError(f"the supply is in {st.tracking} mode: ramp CH1, which CH2 follows")
         if st.channel(ch).output or (coupled and st.any_output_on):
             raise SupplyError(f"CH{ch} is already on: switch it off before a soft start")
-        if st.channel(ch).timer:
-            raise SupplyError(f"CH{ch} has a paused timer program: stop it before a soft start")
+        for c in (1, 2) if coupled else (ch,):  # as _switch_on_checks
+            if st.channel(c).timer:
+                raise SupplyError(f"CH{c} has a paused timer program: stop it before a soft start")
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 1 <= seconds <= max_seconds:
             raise SupplyError(f"seconds must be from 1 to {max_seconds:g}")
         steps = steps or max(2, min(100, round(seconds)))
@@ -881,13 +883,25 @@ class SPD3303X:
         # the ramp is running slow and stops, so its total time stays bounded
         # (the MCP server's spd_all_off waits for it).
         deadline = time.monotonic() + seconds + RAMP_GRACE_S
-        target, limit = self._validated(ch, volts, amps, st)  # LimitError before anything changes
+        # Everything that could need an approval, before anything is sent
+        over = _Violations()
+        checked = over.check(lambda: self._validated(ch, volts, amps, st))
+        self._ocp_requirement(ch, st, over)
+        over.done()
+        target, limit = checked
         if self.ocp_message_showing():
             raise SupplyError("the supply shows 'Over current protect!' (every command takes ~2 s until "
                               "it is cleared, too slow for a soft start): ask the user to press one "
                               "front-panel arrow key first")
         self.set_channel(ch, 0.0, limit)
-        self.output(ch, True, expect_volts=0.0, expect_amps=limit)
+        try:
+            self.output(ch, True, expect_volts=0.0, expect_amps=limit)
+        except LimitError as e:
+            # something changed at the front panel since the check above. The
+            # setpoints have been written, so this must not be put to the user
+            # as a request that has changed nothing yet.
+            raise SupplyError(f"soft start stopped before switching on: {e}. CH{ch} is off, with its "
+                              f"setpoints now 0 V and {limit:g} A") from e
         dwell = seconds / steps
         log: list[dict] = []
         reason = None

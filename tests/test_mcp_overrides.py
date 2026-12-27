@@ -21,6 +21,8 @@ class Accepted:
 class Ctx:
     """Stands in for the MCP Context: answers each elicitation from a script."""
 
+    protocol_version = "2025-11-25"  # asks with elicit(); see test_mcp_protocol.py
+
     def __init__(self, *answers):
         self.answers = list(answers)
         self.asked: list[str] = []
