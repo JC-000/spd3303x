@@ -312,7 +312,7 @@ def test_expired_state_is_refused(fake, monkeypatch):
     state = question()
     import mcp.server.request_state as rs
     now = rs.time.time()
-    monkeypatch.setattr(rs.time, "time", lambda: now + 601)
+    monkeypatch.setattr(rs.time, "time", lambda: now + 3601)
     [(is_error, text)] = retry(state, {"approval": YES})
     assert is_error and "expired" in text and "Nothing was changed" in text and unchanged(fake)
 
@@ -672,7 +672,7 @@ def test_ch3(fake, monkeypatch, version):
     is_error, text = call(version, None, "spd_output", channel=3, on=True)
     assert is_error and "In the way: SPD3303X_CH3_ENABLED." in text and unchanged(fake)
     assert not call(version, User(True), "spd_output", channel=3, on=True)[0]
-    assert fake.out[3] and srv._overrides == {"ch3_enabled": True}
+    assert fake.out[3] and not srv._overrides
 
 
 def needs(name, value):
@@ -682,8 +682,8 @@ def needs(name, value):
 @pytest.mark.parametrize("env, raises, names", [
     ({}, {"ch1_volts": 12, "ch1_amps": 1}, f"{needs('MAX_VOLTS', '12 V')}, {needs('MAX_AMPS', '1 A')}"),
     ({"SPD3303X_CH2_MAX_VOLTS": "3"}, {"ch2_volts": 12}, needs("CH2_MAX_VOLTS", "12 V")),
-    ({"SPD3303X_MAX_OCP": "1"}, {"ch1_ocp": 2, "ch2_ocp": 2}, needs("MAX_OCP", "2 A")),
-    ({"SPD3303X_CH1_MAX_OCP": "1"}, {"ch1_ocp": 2}, needs("CH1_MAX_OCP", "2 A")),
+    ({"SPD3303X_MAX_OCP": "1"}, {"ch1_ocp": 2, "ch2_ocp": 2}, "SPD3303X_MAX_OCP"),
+    ({"SPD3303X_CH1_MAX_OCP": "1"}, {"ch1_ocp": 2}, "SPD3303X_CH1_MAX_OCP"),
     ({}, {"series_total": 12}, needs("MAX_VOLTS", "12 V")),
     ({}, {"ch1_volts": 12, "ch2_volts": 12, "series_total": 24}, needs("MAX_VOLTS", "24 V")),
     ({}, {"series_total": 40}, needs("MAX_VOLTS", "32 V")),  # at the hardware maximum the total is unbounded
@@ -692,7 +692,7 @@ def needs(name, value):
     ({"SPD3303X_MAX_VOLTS": None, "SPD3303X_CH1_MAX_VOLTS": "5"},
      {"ch1_volts": 12, "ch2_volts": 12, "series_total": 24}, needs("CH1_MAX_VOLTS", "24 V")),
     ({"SPD3303X_CH1_MAX_OCP": "1", "SPD3303X_CH2_MAX_OCP": "3"}, {"ch1_ocp": 2, "ch2_ocp": 2},
-     needs("CH1_MAX_OCP", "2 A")),
+     "SPD3303X_CH1_MAX_OCP"),
 ])
 def test_settings_named_in_the_refusal(fake, monkeypatch, env, raises, names):
     for key, value in env.items():
@@ -774,4 +774,4 @@ def test_old_questions_are_forgotten(fake):
 
 def test_the_time_limit_is_ours():
     boundary = next(m for m in srv.mcp.middleware if type(m).__name__ == "RequestStateBoundary")
-    assert boundary._security.ttl == srv.APPROVAL_TTL_S == 600
+    assert boundary._security.ttl == srv.APPROVAL_TTL_S == 3600

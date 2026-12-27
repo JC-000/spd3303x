@@ -7,8 +7,9 @@ Limits from the environment are this project's cap. A setpoint or switch-on
 above the cap is put to the user through MCP elicitation, a prompt the client
 shows the user and Claude cannot answer. An approval raises the cap only as far
 as the request needed, and lasts until CH1 and CH2 have been on and are all off
-again (or until spd_all_off, which also cancels any question still open). A
-client that cannot elicit gets a refusal.
+again, the tracking mode changes, a memory is recalled, or spd_all_off (which
+also cancels any question still open). An approval for CH3 covers one
+switch-on. A client that cannot elicit gets a refusal.
 
 How the prompt travels depends on the negotiated protocol. Up to 2025-11-25 the
 server sends elicitation/create while the tool call waits. From 2026-07-28 it
@@ -29,7 +30,7 @@ import threading
 import time
 from collections.abc import Mapping
 from contextlib import contextmanager
-from typing import Callable, Literal
+from typing import Annotated, Callable, Literal
 
 import anyio
 import anyio.from_thread
@@ -41,15 +42,15 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import (CallToolResult, ElicitRequest, ElicitRequestFormParams, ElicitResult,
                        InputRequiredResult, TextContent, ToolAnnotations)
 from mcp_types.version import is_version_at_least
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 
 from .firmware import FirmwareCheckError, compare, fetch_page
-from .supply import (HW_MAX_AMPS, HW_MAX_VOLTS, SPD3303X, Limits, LimitError, SupplyError, connect,
-                     summarize)
+from .supply import (HW_MAX_AMPS, HW_MAX_VOLTS, OCP_OFF_AMPS, SPD3303X, TIMER_MAX_S, Limits, LimitError,
+                     SupplyError, connect, summarize)
 from .transport import TransportError
 
-# How long a 2026-07-28 question can be answered.
-APPROVAL_TTL_S = 600
+# How long an approval prompt can be answered, on either protocol.
+APPROVAL_TTL_S = 3600
 
 mcp = MCPServer(
     "spd3303x",
@@ -69,8 +70,9 @@ mcp = MCPServer(
         "server refuses if the live setpoints differ. This project's cap is in spd_status "
         "under 'cap'. A request above it makes the server ask the user directly for "
         "approval; if they decline, do not look for a way around it, tell them what was "
-        "refused. Approvals show under 'overrides' and end once the outputs are all off, or "
-        "when the tracking mode changes. Do not run the spd3303x CLI or this driver from a shell "
+        "refused. Approvals show under 'overrides' and end once the outputs have been on and "
+        "are all off again, at spd_all_off, when the tracking mode changes, or at a "
+        "spd_recall. An approval for CH3 covers one switch-on. Do not run the spd3303x CLI or this driver from a shell "
         "to change setpoints or switch outputs: that goes around the cap. "
         "Limits "
         "bound setpoints, not the current that flows: at a few mA the supply's current limit "
@@ -86,16 +88,21 @@ mcp = MCPServer(
         "expected draw. After a trip the supply shows 'Over current protect!' until the "
         "user presses a front-panel arrow key, and every command takes ~2 s meanwhile; "
         "spd_status then reports 'ocp_message' when it can tell (it can miss it). Ask the "
-        "user to press one arrow key once. A project can require OCP: then outputs only "
-        "switch on with OCP armed at or below its level ('cap' in spd_status). "
+        "user to press one arrow key once. A project can require OCP: then CH1 and CH2 only "
+        "switch on with OCP armed at or below its level ('cap' in spd_status). CH3 is not "
+        "covered by it. "
         "For a first power-up of old or unknown equipment, or loads with large "
         "capacitors, use spd_ramp (soft start) instead of spd_output: it raises the "
         "voltage in steps and stops if the current runs away. "
         "A timer program (spd_timer_set, spd_timer) steps a channel through up to five "
         "voltage/current/duration steps and switches the output on by itself: treat "
         "starting it like switching the output on. Switching an output off only pauses its "
-        "timer, and switching it on again resumes the program; spd_all_off stops timers, "
-        "and it also stops a running spd_ramp. "
+        "timer, and switching it on again resumes the program; spd_all_off stops timers. "
+        "A running spd_ramp is stopped by spd_all_off, and by spd_output or spd_timer with "
+        "on false for its channel. spd_all_off also cancels requests still waiting for the "
+        "supply that would set a setpoint or OCP, switch on, store a timer step, start a "
+        "timer or soft start, recall a memory or change the tracking mode; waiting "
+        "spd_save, spd_display, spd_lan_config and read-only calls still run. "
         "When finished, or if "
         "anything looks wrong (unexpected CC, current near the limit, a reading that does "
         "not match), switch the outputs off with spd_all_off."
@@ -151,24 +158,30 @@ def _grant(raises: dict, tracking: str | None, epoch: int) -> None:
         if tracking != _overrides_mode:
             _clear_overrides()
         _overrides_mode = tracking
-        for key, value in raises.items():
-            current = _overrides.get(key, False if key == "ch3_enabled" else 0.0)
-            _overrides[key] = (current or value) if key == "ch3_enabled" else max(current, value)
+        _merge(_overrides, raises)
 
 
-def _expire_overrides(psu: SPD3303X) -> None:
+def _merge(approved: dict, raises: dict) -> None:
+    for key, value in raises.items():
+        current = approved.get(key, False if key == "ch3_enabled" else 0.0)
+        approved[key] = (current or value) if key == "ch3_enabled" else max(current, value)
+
+
+def _expire_overrides(psu: SPD3303X) -> bool:
     """Approvals last until the load has been powered and is off again. A call
     that switched something on counts as powered, even if the output is off
-    again by the time it returns (an OCP trip, a short timer program)."""
+    again by the time it returns (an OCP trip, a short timer program). False:
+    there are approvals, and the status that says whether they still hold could
+    not be read."""
     global _live
     if not _overrides:
-        return
+        return True
     if psu.energized:
         _live = True
     try:
         st = psu.status()
     except Exception:
-        return
+        return False
     if str(st.tracking) != _overrides_mode:
         # the mode changed (front panel, the CLI, a failed spd_tracking): the
         # approvals were worked out for the old one
@@ -177,6 +190,7 @@ def _expire_overrides(psu: SPD3303X) -> None:
         _live = True
     elif _live:
         _clear_overrides()
+    return True
 
 
 def _clear_overrides() -> None:
@@ -194,6 +208,32 @@ def _cancel_questions() -> None:
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 SAFE_CHANGE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 POWERS_LOAD = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+# repeating the call can power the load again (after a trip, a stop, a timer's end)
+POWERS_AGAIN = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
+
+
+def _no_bool(value: object) -> object:
+    if isinstance(value, bool):  # pydantic would take true as 1
+        raise ValueError("a number is needed here, not true or false")
+    return value
+
+
+# Numeric tool parameters. The ranges add to the checks in the tools and the
+# driver and replace none of them.
+NOT_BOOL = BeforeValidator(_no_bool)
+Channel = Annotated[Literal[1, 2], NOT_BOOL]
+AnyChannel = Annotated[Literal[1, 2, 3], NOT_BOOL]
+Slot = Annotated[Literal[1, 2, 3, 4, 5], NOT_BOOL]
+TimerStep = Annotated[Literal[1, 2, 3, 4, 5], NOT_BOOL]
+Volts = Annotated[float, Field(ge=0, le=HW_MAX_VOLTS), NOT_BOOL]
+Amps = Annotated[float, Field(ge=0, le=HW_MAX_AMPS), NOT_BOOL]
+OcpAmps = Annotated[float, Field(ge=0.001, le=OCP_OFF_AMPS), NOT_BOOL]
+AbortAmps = Annotated[float, Field(gt=0), NOT_BOOL]  # no upper bound: parallel mode reads up to twice 3.2 A
+RampSeconds = Annotated[float, Field(ge=1, le=60), NOT_BOOL]
+RampSteps = Annotated[int, Field(ge=2, le=200), NOT_BOOL]
+TimerSeconds = Annotated[int, Field(ge=0, le=TIMER_MAX_S), NOT_BOOL]
+Count = Annotated[int, Field(ge=1, le=600), NOT_BOOL]
+Interval = Annotated[float, Field(ge=0, le=60), NOT_BOOL]
 
 
 @contextmanager
@@ -208,9 +248,10 @@ def supply(limits: Limits | None = None, once: dict | None = None, wait_s: float
     try:
         base = limits or Limits.from_env()  # parse first: a bad setting must not leave it locked
         with connect(limits=base, lock_timeout=max(10.0, wait_s)) as psu:
-            _expire_overrides(psu)
+            known = _expire_overrides(psu)
             if limits is None:
-                psu.limits = _effective_limits().raised(once or {})
+                # approvals that may have ended do not count for this call
+                psu.limits = (_effective_limits() if known else base).raised(once or {})
             try:
                 yield psu
             except LimitError as e:
@@ -221,6 +262,8 @@ def supply(limits: Limits | None = None, once: dict | None = None, wait_s: float
                         pass
                 e.tracking = psu.last_tracking
                 e.epoch = _epoch
+                if e.raises:  # it will be put to the user
+                    e.state = _present_state(psu)
                 raise
             finally:
                 _expire_overrides(psu)
@@ -233,6 +276,19 @@ def supply(limits: Limits | None = None, once: dict | None = None, wait_s: float
         raise ToolError(str(e)) from e
     finally:
         _lock.release()
+
+
+def _present_state(psu: SPD3303X) -> dict | None:
+    """What the approval prompt says about CH1 and CH2; None: not readable."""
+    try:
+        st = psu.status()
+        state: dict = {"tracking": st.tracking}
+        for c in (1, 2):
+            volts, amps = psu.setpoints(c)
+            state[f"ch{c}"] = {"output": st.channel(c).output, "set_volts": volts, "set_amps": amps}
+    except Exception:
+        return None
+    return state
 
 
 class Approval(BaseModel):
@@ -267,16 +323,57 @@ _ANSWER_KEY = "approval"
 _pending: dict[str, float] = {}
 
 
-def _question(request: str, e: LimitError, lasting: bool) -> str:
+def _state_line(e: LimitError, channel: int, live: bool) -> str:
+    """What the outputs the request is about are doing now."""
+    if channel == 3:
+        return "CH3's state cannot be read."
+    if e.state is None:
+        return "The supply's present state could not be read."
+    shown = [e.state[f"ch{c}"] for c in ((channel,) if e.state["tracking"] == "independent" else (1, 2))]
+    names = (channel,) if len(shown) == 1 else (1, 2)
+    lines = [f"CH{c} is {'ON now' if s['output'] else 'off'}, set to {s['set_volts']:g} V with a "
+             f"{s['set_amps']:g} A limit." for c, s in zip(names, shown)]
+    if live and any(s["output"] for s in shown):
+        lines.append("This changes what the load gets at once.")
+    return " ".join(lines)
+
+
+def _opens(e: LimitError) -> str:
+    """Everything that will be allowed once `e.raises` is approved, with the
+    approvals that stay in force: the limits are per quantity, so any
+    combination of them passes. Worked out the way _grant will."""
+    approved = dict(_overrides) if e.tracking == _overrides_mode else {}
+    _merge(approved, e.raises)
+    after = Limits.from_env().raised(approved)
+    items = [f"CH{c} up to {after.volts(c):g} V and up to {after.amps(c):g} A"
+             for c in (1, 2) if f"ch{c}_volts" in e.raises or f"ch{c}_amps" in e.raises]
+    if "series_total" in e.raises:
+        items.append(f"the series output (CH1- to CH2+) up to {after.series_volts():g} V")
+    if "parallel_total" in e.raises:
+        items.append(f"the combined parallel current up to {after.parallel_amps():g} A")
+    combined = ", in any combination" if items else ""
+    for c in (1, 2):
+        if f"ch{c}_ocp" in e.raises and (ocp := after.ocp(c)) is not None:
+            level = "off (it never trips)" if ocp >= OCP_OFF_AMPS else f"up to {ocp:g} A"
+            items.append(f"CH{c} over-current protection {level}")
+    return f"Allowing it opens: {', '.join(items)}{combined}."
+
+
+def _question(request: str, e: LimitError, lasting: bool, channel: int, live: bool) -> str:
     cap = Limits.from_env()
-    how_long = ("The approval lasts until the outputs have been switched on and are all off "
-                "again." if lasting else "This only stores it: starting the program will ask "
-                "again.")
+    if channel == 3:
+        how_long = "This allows this one switch-on of CH3: switching it on again will ask again."
+    elif not lasting:
+        how_long = "This only stores it: starting the program will ask again."
+    else:
+        how_long = (f"{_opens(e)} The approval lasts until the outputs have been switched on and are "
+                    "all off again.")
     need = "".join(f", CH{c} OCP at or below {v:g} A" for c, v in ((1, cap.ch1_ocp), (2, cap.ch2_ocp))
                    if v is not None)
     return (f"spd3303x: {request}\n\n{e}. That is outside this project's cap "
             f"(CH1 {cap.ch1_volts:g} V / {cap.ch1_amps:g} A, CH2 {cap.ch2_volts:g} V / "
-            f"{cap.ch2_amps:g} A{need}). Allow it? {how_long}")
+            f"{cap.ch2_amps:g} A{need}).\n{_state_line(e, channel, live)}\n{how_long}\n"
+            f"Allow it? Answer within {APPROVAL_TTL_S // 60} minutes: a later answer does not count.")
 
 
 def _not_approved(why: str) -> ToolError:
@@ -315,7 +412,8 @@ def _settings_in_the_way(raises: dict) -> str:
                     add(channel, what, min(value, hw))
         elif getattr(cap, key) is not None and getattr(cap, key) < value:  # ch1_volts, ch2_amps, ch1_ocp, ...
             add(int(key[2]), key.rsplit("_", 1)[1].upper(), value)
-    return ", ".join(name if value is None else
+    # no value for a required OCP: "at least x A" would read as advice to loosen it
+    return ", ".join(name if value is None or name.endswith("_OCP") else
                      f"{name} (this request needs at least {value:g} {'V' if name.endswith('VOLTS') else 'A'})"
                      for name, value in needed.items())
 
@@ -336,8 +434,9 @@ def _could_not_ask(why: str, raises: dict, error: object) -> ToolError:
     return ToolError(
         f"{why}: above this project's cap, and the client could not ask the user to approve it "
         f"({error}), so it is refused and {_unchanged()}. In the way: "
-        f"{_settings_in_the_way(raises)}. {ocp}Only the user can raise this project's cap, in their own "
-        "terminal, by giving this project its own local-scope spd3303x entry (claude mcp add "
+        f"{_settings_in_the_way(raises)}. {ocp}Only the user can raise this project's cap: it is set by the "
+        "SPD3303X_* environment settings in this client's MCP server configuration, and only the user "
+        "may change them. In Claude Code: in their own terminal, by giving this project its own local-scope spd3303x entry (claude mcp add "
         "spd3303x -s local ...) and reconnecting with /mcp. That entry replaces the user-scope one, "
         "so it must repeat every other SPD3303X_* setting the project needs (serial or host, OCP "
         "requirement, CH3 lock); an existing local entry has to be removed first (claude mcp remove "
@@ -406,11 +505,14 @@ def _read_answer(ctx: Context) -> dict:
 
 async def _with_approval(ctx: Context, request: str, action: Callable[[SPD3303X], dict],
                          lasting: bool = True,
-                         answered: Callable[[], None] | None = None) -> dict | InputRequiredResult:
+                         answered: Callable[[], None] | None = None, *, channel: int,
+                         live: bool = False) -> dict | InputRequiredResult:
     """Run `action`; if it is over the cap, ask the user (not Claude) to allow
     it, and on approval raise the cap as far as needed and run it again.
     lasting=False approves this one call only (storing a timer step powers
-    nothing: starting the program asks again).
+    nothing: starting the program asks again; CH3 cannot be seen to go off, so
+    its approval covers one switch-on). `channel` is the one the request is
+    about, `live` whether the action changes what an output already on gives.
 
     From protocol 2026-07-28 asking ends this call with an InputRequiredResult,
     and the answer arrives in a new call that starts here again. What it grants
@@ -440,12 +542,13 @@ async def _with_approval(ctx: Context, request: str, action: Callable[[SPD3303X]
                 raise ToolError(f"{e}: still above the cap after {MAX_ASKS} approvals, so it is refused and "
                                 f"{_unchanged()}") from e
             epoch = e.epoch
-            message = _question(request, e, lasting)
+            message = _question(request, e, lasting, channel, live)
             asked += 1
             if by_result:
                 return _ask_by_result(ctx, message, {"why": str(e), "raises": e.raises,
                                                      "tracking": e.tracking, "once": once, "asks": asked,
                                                      "epoch": epoch})
+            asked_at = time.monotonic()
             try:
                 answer = await ctx.elicit(message, Approval)
             except ValueError as err:  # the SDK: an answer came, but not one it can read
@@ -456,6 +559,10 @@ async def _with_approval(ctx: Context, request: str, action: Callable[[SPD3303X]
                 answered()
             if answer.action != "accept" or not answer.data.allow:
                 raise _not_approved(str(e))
+            if time.monotonic() - asked_at > APPROVAL_TTL_S:  # 2026-07-28: the sealed state expires
+                raise ToolError(f"{e}: above this project's cap. The answer to the approval prompt came more "
+                                f"than {APPROVAL_TTL_S // 60} minutes after the question, so it does not "
+                                f"count, and {_unchanged()}. Make the request again to be asked again.")
             await _allow(e.raises, e.tracking, lasting, once, epoch)
 
 
@@ -530,7 +637,8 @@ def spd_status() -> dict:
     (off/running/paused), waveform display, and 'ocp_message' when the
     screen shows 'Over current protect!' (an output was cut by over-current
     protection; the user clears it with an arrow key). Also this project's
-    'cap', approved 'overrides' and the effective 'limits'."""
+    'cap', approved 'overrides' and the effective 'limits'. A field that could
+    not be read is null and listed under 'errors'."""
     with supply() as psu:
         out = psu.snapshot()
         out["cap"] = Limits.from_env().to_dict()
@@ -538,38 +646,65 @@ def spd_status() -> dict:
         return out
 
 
+def _output_state(psu: SPD3303X, channel: int) -> dict:
+    try:
+        cs = psu.status().channel(channel)
+    except Exception:  # the readings are still good
+        return {"output": None, "mode": None}
+    return {"output": cs.output, "mode": cs.mode if cs.output else None}
+
+
 @mcp.tool(annotations=READ_ONLY)
-def spd_measure(channel: Literal[1, 2], count: int = 1, interval_s: float = 0.0,
+def spd_measure(channel: Channel, count: Count = 1, interval_s: Interval = 0.0,
                 include_readings: bool = False) -> dict:
     """Read the live output of CH1 or CH2 `count` times (1-600), `interval_s`
     apart, and return mean/min/max/stdev of volts, amps and watts. Blocks for
     count * interval_s, at most 300 s; the supply is released between spaced
     readings, so other tools (such as spd_all_off) can run meanwhile.
     include_readings adds each timestamped reading. Current readings have 1 mA
-    resolution and are approximate at a few mA."""
+    resolution and are approximate at a few mA. 'output' says whether the
+    channel was on at the last reading and 'mode' CV or CC (null when off);
+    both are null if the status could not be read."""
     if not 1 <= count <= 600:
         raise ToolError("count must be 1-600")
     if not 0 <= interval_s <= 60 or count * interval_s > 300:
         raise ToolError("interval_s must be 0-60 and count * interval_s at most 300 s")
     readings = []
+    state: dict = {}
     if not interval_s:
         with supply() as psu:
             readings = [psu.measure(channel) for _ in range(count)]
+            state = _output_state(psu, channel)
     else:
         for i in range(count):
             if i:
                 time.sleep(interval_s)
             with supply() as psu:
                 readings.append(psu.measure(channel))
-    out = {"channel": f"CH{channel}", "summary": summarize(readings)}
+                if i == count - 1:
+                    state = _output_state(psu, channel)
+    out = {"channel": f"CH{channel}", "summary": summarize(readings), **state}
+    if state["output"] is False:
+        out["note"] = "the output is off: these are readings of an output that is switched off"
     if include_readings:
         out["readings"] = [vars(r) for r in readings]
     return out
 
 
+def _and_output(psu: SPD3303X, channel: int, result: dict) -> dict:
+    """`result` of a change that was made and confirmed, with the output state.
+    Failing to read that must not turn the change into an error."""
+    try:
+        result["output"] = psu.status().channel(channel).output
+    except Exception as e:
+        result["output"] = None
+        result["warning"] = f"the setting was applied and confirmed, but the output state could not be read ({e})"
+    return result
+
+
 @mcp.tool(annotations=POWERS_LOAD)
-async def spd_set(channel: Literal[1, 2], ctx: Context, volts: float | None = None,
-                  amps: float | None = None) -> dict | InputRequiredResult:
+async def spd_set(channel: Channel, ctx: Context, volts: Volts | None = None,
+                  amps: Amps | None = None) -> dict | InputRequiredResult:
     """Set the voltage and/or current-limit setpoint of CH1 or CH2; omitted ones
     are left alone. Both are checked against the limits before either is sent,
     and each is read back. Above this project's cap the user is asked directly
@@ -577,18 +712,20 @@ async def spd_set(channel: Literal[1, 2], ctx: Context, volts: float | None = No
     immediately (a lowered current limit is applied first). In series or
     parallel mode set CH1 only: CH2 follows, and CH1 must then satisfy both
     channels' limits. Values are per channel: in series mode the output gets
-    twice `volts`, in parallel mode up to twice `amps`. Returns the channel's
-    setpoints and output state."""
+    twice `volts`, in parallel mode up to twice `amps`. In series mode at most
+    30 V per channel (60 V across the output), which no approval can exceed.
+    Returns the channel's setpoints and output state ('output' is null, with a
+    warning, if it could not be read after the change)."""
     if volts is None and amps is None:
         raise ToolError("give volts and/or amps")
     parts = [f"{volts:g} V" if volts is not None else "", f"{amps:g} A current limit" if amps is not None else ""]
 
     def action(psu: SPD3303X) -> dict:
         v, a = psu.set_channel(channel, volts, amps)
-        return {"channel": f"CH{channel}", "set_volts": v, "set_amps": a,
-                "output": psu.status().channel(channel).output}
+        return _and_output(psu, channel, {"channel": f"CH{channel}", "set_volts": v, "set_amps": a})
 
-    return await _with_approval(ctx, f"set CH{channel} to {' and '.join(p for p in parts if p)}", action)
+    return await _with_approval(ctx, f"set CH{channel} to {' and '.join(p for p in parts if p)}", action,
+                                channel=channel, live=True)
 
 
 async def _switch_off(channel: int, action: Callable[[SPD3303X], dict]) -> dict:
@@ -612,9 +749,9 @@ async def _switch_off(channel: int, action: Callable[[SPD3303X], dict]) -> dict:
     return await anyio.to_thread.run_sync(_run, run, None, None, False, limiter=_off_limiter)
 
 
-@mcp.tool(annotations=POWERS_LOAD)
-async def spd_output(channel: Literal[1, 2, 3], on: bool, ctx: Context,
-                     expect_volts: float | None = None, expect_amps: float | None = None) -> dict | InputRequiredResult:
+@mcp.tool(annotations=POWERS_AGAIN)
+async def spd_output(channel: AnyChannel, on: bool, ctx: Context,
+                     expect_volts: Volts | None = None, expect_amps: Amps | None = None) -> dict | InputRequiredResult:
     """Switch an output on or off. When switching CH1 or CH2 on, pass
     expect_volts and expect_amps: the setpoints you set or the user confirmed.
     The switch-on is refused (or undone) unless the live setpoints match them,
@@ -628,14 +765,21 @@ async def spd_output(channel: Literal[1, 2, 3], on: bool, ctx: Context,
     remote status, so it is sent unconfirmed. In series or parallel mode CH1
     switches both channels and CH2 is refused. If the channel has a paused
     timer program, switching on resumes it, so its steps are checked too.
-    Switching off CH1 or CH2 also stops a spd_ramp running on it (in series or
-    parallel mode, from either channel)."""
+    Passing expect_volts or expect_amps is refused while that channel has a
+    timer program paused or running: stop the timer first (spd_timer off or
+    spd_all_off) or leave them out. A CH3 switch-on that cannot be confirmed
+    is sent OFF again, and the error says CH3 may be on. Where the project has
+    CH3 disabled, each switch-on of it asks the user. Switching off CH1 or CH2
+    also stops a spd_ramp running on it (in series or parallel mode, from
+    either channel). Switching off a channel whose timer is running only
+    pauses the program, and the reply says so."""
     def action(psu: SPD3303X) -> dict:
         return psu.output(channel, on, expect_volts, expect_amps)
 
     if not on:
         return await _switch_off(channel, action)
-    return await _with_approval(ctx, f"switch CH{channel} on", action)
+    return await _with_approval(ctx, f"switch CH{channel} on", action, lasting=channel != 3,
+                                channel=channel)
 
 
 # spd_all_off stops a running ramp through its check, so it does not wait for
@@ -644,9 +788,9 @@ async def spd_output(channel: Literal[1, 2, 3], on: bool, ctx: Context,
 RAMP_MAX_S = 60
 
 
-@mcp.tool(annotations=POWERS_LOAD)
-async def spd_ramp(channel: Literal[1, 2], volts: float, amps: float, seconds: float, ctx: Context,
-                   abort_amps: float | None = None, steps: int | None = None) -> dict | InputRequiredResult:
+@mcp.tool(annotations=POWERS_AGAIN)
+async def spd_ramp(channel: Channel, volts: Volts, amps: Amps, seconds: RampSeconds, ctx: Context,
+                   abort_amps: AbortAmps | None = None, steps: RampSteps | None = None) -> dict | InputRequiredResult:
     """Soft start: switch CH1 or CH2 on at 0 V with current limit `amps`, then
     raise the voltage to `volts` in equal steps over `seconds` (1-60; about
     one step a second unless `steps` is given), measuring at each step. Use it
@@ -655,7 +799,10 @@ async def spd_ramp(channel: Literal[1, 2], volts: float, amps: float, seconds: f
     switch-on surge to trip over-current protection. It stops and switches the
     output off if the current exceeds `abort_amps`, if the channel sits in its
     current limit at two steps in a row, or if the output goes off (an OCP
-    trip). On success the output is left on at `volts`. The output must be off
+    trip). If the output cannot be confirmed off after a stop, the call is an
+    error that says so. On success the output is left on at `volts`; if reading
+    back fails after a completed ramp, the reply still says it is on. `steps`
+    is 2 to 200. The output must be off
     first, with no paused timer program. Checked like spd_set plus spd_output (above this project's cap the
     user is asked directly). The reply has the step log (set and measured
     volts, amps, CV/CC). In series or parallel mode ramp CH1; `volts` and
@@ -690,7 +837,8 @@ async def spd_ramp(channel: Literal[1, 2], volts: float, amps: float, seconds: f
                         max_seconds=RAMP_MAX_S, check=check)
 
     return await _with_approval(ctx, f"soft-start CH{channel} to {volts:g} V, {amps:g} A limit, over "
-                                     f"{seconds:g} s", action, answered=lambda: offs.update(_off_requests))
+                                     f"{seconds:g} s", action, answered=lambda: offs.update(_off_requests),
+                                channel=channel)
 
 
 def spd_all_off() -> dict:
@@ -702,7 +850,10 @@ def spd_all_off() -> dict:
     for the supply that would set a setpoint or OCP, switch on, store a timer
     step, start a timer or soft start, recall a memory or change the tracking
     mode are cancelled. Waiting spd_save, spd_display, spd_lan_config and
-    read-only calls still run."""
+    read-only calls still run. Over a LAN connection that cannot be reached it
+    gives up after about 30 s (about a minute if the supply accepts connections
+    but does not answer) and says to use another connection or the front
+    panel."""
     _cancel_questions()  # at once, not after waiting for the supply
     ended = False
     try:
@@ -743,49 +894,83 @@ def spd_tracking(mode: Literal["independent", "series", "parallel"]) -> dict:
     CH2- inside, so no jumper) at up to 60 V. Parallel: the channels share the
     load at up to 6.4 A, output on CH1, and CH2's terminals are live too. Never
     choose parallel mode with a wire from CH1- to CH2+ (series wiring on
-    supplies without the internal link): in parallel mode it shorts CH2. Refused while CH1 or CH2 is on."""
+    supplies without the internal link): in parallel mode it shorts CH2.
+    Refused while CH1 or CH2 is on or a timer program is paused. Ends any
+    approvals above the cap."""
     epoch = _epoch
     with supply() as psu:
         if epoch != _epoch:  # as in _run
             raise _cancelled()
+        approved = bool(_overrides)
         result = psu.set_tracking(mode).to_dict()
-    # an approval was worked out for the old mode (series doubles CH1's volts)
-    _clear_overrides()
+        # an approval was worked out for the old mode (series doubles CH1's volts)
+        _clear_overrides()
+        if approved:
+            result["overrides"] = "cleared"
     return result
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True,
                                       openWorldHint=False))
-def spd_save(slot: Literal[1, 2, 3, 4, 5]) -> dict:
+def spd_save(slot: Slot) -> dict:
     """Store both channels' setpoints, OCP settings, timer steps and the
     tracking mode in memory slot 1-5, overwriting it (not output states)."""
     with supply() as psu:
         psu.save(slot)
-        return {"saved": slot}
+        return {"saved": slot, "note": "sent; the supply does not acknowledge a save, so it is unconfirmed"}
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True,
                                       openWorldHint=False))
-def spd_recall(slot: Literal[1, 2, 3, 4, 5]) -> dict:
+def spd_recall(slot: Slot) -> dict:
     """Load memory slot 1-5: both channels' setpoints, OCP settings, timer
-    steps and the tracking mode, replacing the current ones (an empty slot
-    changes nothing). Refused while CH1 or CH2 is on; if the recall switches an
-    output on anyway, everything is switched off again. Returns the recalled
-    setpoints, OCP and mode, and warns if they break the limits. A change of
-    tracking mode ends any approvals, as spd_tracking does."""
+    steps and the tracking mode, replacing the current ones. Refused while CH1
+    or CH2 is on or a timer program is paused. Returns the recalled setpoints,
+    OCP and mode, and says when nothing changed (the slot may be empty). A
+    warning says what breaks the limits: switching on will ask. If reading back
+    fails after the recall was sent, CH1 and CH2 are switched off (CH3, which a
+    recall does not change, is left alone); if an output reads on after the
+    recall, everything is switched off, CH3 included. A recall ends any
+    approvals above the cap, also one that fails or is refused."""
     epoch = _epoch
     with supply() as psu:
         if epoch != _epoch:  # as in _run
             raise _cancelled()
-        result = psu.recall(slot)
-    if result.get("tracking_changed"):
-        _clear_overrides()  # as spd_tracking does
-        result["overrides"] = "cleared (the tracking mode changed)"
+        approved = bool(_overrides)
+        try:
+            result = psu.recall(slot)
+        finally:  # a recall that failed may have changed the tracking mode too
+            _clear_overrides()
+        changed = result.get("tracking_changed")
+        if changed:
+            result["overrides"] = "cleared (the tracking mode changed)"
+        elif approved:
+            result["overrides"] = "cleared (by the recall)"
+        if approved or changed:
+            _recheck_recall(psu, result, approved)
     return result
 
 
-@mcp.tool(annotations=SAFE_CHANGE)
-async def spd_ocp(channel: Literal[1, 2], amps: float, ctx: Context) -> dict | InputRequiredResult:
+def _recheck_recall(psu: SPD3303X, result: dict, approved: bool) -> None:
+    """The driver checked the recalled settings with approvals that have now
+    ended: check them against the plain cap."""
+    psu.limits = Limits.from_env()
+    try:
+        problems = psu.recall_warnings(psu.status())
+    except Exception as e:
+        result["note"] = "; ".join(filter(None, (result.get("note"),
+                                   f"the settings could not be checked against this project's cap again ({e})")))
+        return
+    if not problems:
+        result.pop("warning", None)
+        return
+    ended = "the approvals ended with this recall, and " if approved else ""
+    result["warning"] = (f"the recalled settings break this project's cap ({'; '.join(problems)}); {ended}"
+                         "switching on will ask for approval (a client that cannot ask refuses)")
+
+
+@mcp.tool(annotations=POWERS_LOAD)  # raising or disarming it takes a protection away
+async def spd_ocp(channel: Channel, amps: OcpAmps, ctx: Context) -> dict | InputRequiredResult:
     """Set CH1's or CH2's over-current protection: the supply switches the
     output off itself when the current reaches `amps` (0.001-3.5 A; 3.5 A, the
     default, is above the 3.2 A maximum and never trips). Independent of this
@@ -800,15 +985,14 @@ async def spd_ocp(channel: Literal[1, 2], amps: float, ctx: Context) -> dict | I
     is on asks the user. The setting survives a power cycle: set it back to
     3.5 A when finished if that is how it was found."""
     def action(psu: SPD3303X) -> dict:
-        return {"channel": f"CH{channel}", "ocp_amps": psu.set_ocp(channel, amps),
-                "output": psu.status().channel(channel).output}
+        return _and_output(psu, channel, {"channel": f"CH{channel}", "ocp_amps": psu.set_ocp(channel, amps)})
 
     return await _with_approval(ctx, f"set CH{channel} over-current protection to {amps:g} A "
-                                     "while the output is on", action)
+                                     "while the output is on", action, channel=channel, live=True)
 
 
 @mcp.tool(annotations=READ_ONLY)
-def spd_timer_get(channel: Literal[1, 2]) -> dict:
+def spd_timer_get(channel: Channel) -> dict:
     """The five steps of CH1's or CH2's timer program (volts, amps, seconds),
     and whether the timer is off, running or paused."""
     with supply() as psu:
@@ -819,8 +1003,8 @@ def spd_timer_get(channel: Literal[1, 2]) -> dict:
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True,
                                       openWorldHint=False))
-async def spd_timer_set(channel: Literal[1, 2], step: Literal[1, 2, 3, 4, 5], volts: float, amps: float,
-                        seconds: int, ctx: Context) -> dict | InputRequiredResult:
+async def spd_timer_set(channel: Channel, step: TimerStep, volts: Volts, amps: Amps,
+                        seconds: TimerSeconds, ctx: Context) -> dict | InputRequiredResult:
     """Store one step of CH1's or CH2's timer program, overwriting it: the
     voltage and current limit to apply, and for how long (whole seconds,
     0-10000). Steps run in order when the timer starts; give unused steps 0 s.
@@ -830,11 +1014,11 @@ async def spd_timer_set(channel: Literal[1, 2], step: Literal[1, 2, 3, 4, 5], vo
         return {"channel": f"CH{channel}", **psu.set_timer_step(channel, step, volts, amps, seconds)}
 
     return await _with_approval(ctx, f"store CH{channel} timer step {step}: {volts:g} V, {amps:g} A "
-                                     f"for {seconds} s", action, lasting=False)
+                                     f"for {seconds} s", action, lasting=False, channel=channel)
 
 
-@mcp.tool(annotations=POWERS_LOAD)
-async def spd_timer(channel: Literal[1, 2], on: bool, ctx: Context) -> dict | InputRequiredResult:
+@mcp.tool(annotations=POWERS_AGAIN)
+async def spd_timer(channel: Channel, on: bool, ctx: Context) -> dict | InputRequiredResult:
     """Start or stop CH1's or CH2's timer program. Starting switches the output
     on by itself and steps through the program, then switches it off at the
     end: confirm with the user what is wired, as for spd_output. Every step is
@@ -846,11 +1030,11 @@ async def spd_timer(channel: Literal[1, 2], on: bool, ctx: Context) -> dict | In
 
     if not on:
         return await _switch_off(channel, action)
-    return await _with_approval(ctx, f"start CH{channel}'s timer program", action)
+    return await _with_approval(ctx, f"start CH{channel}'s timer program", action, channel=channel)
 
 
 @mcp.tool(annotations=SAFE_CHANGE)
-def spd_display(channel: Literal[1, 2], waveform: bool | None = None, select: bool = False) -> dict:
+def spd_display(channel: Channel, waveform: bool | None = None, select: bool = False) -> dict:
     """Front panel: `waveform` shows (true) or hides (false) the channel's
     live voltage/current graph on the supply's screen; `select` makes it the
     channel the knob and keys act on. Display only: no data comes back."""
@@ -881,7 +1065,8 @@ def spd_lan_config(dhcp: bool | None = None, ip: str | None = None, mask: str | 
 @mcp.tool(annotations=READ_ONLY)
 def spd_lan_status() -> dict:
     """The supply's LAN settings: IP address, netmask, gateway, DHCP on/off.
-    An address of 0.0.0.0 with DHCP on means no link or no DHCP lease."""
+    An address of 0.0.0.0 with DHCP on means no link or no DHCP lease. An error
+    when the supply answers none of the queries."""
     with supply() as psu:
         return psu.lan()
 
