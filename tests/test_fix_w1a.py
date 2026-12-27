@@ -342,3 +342,77 @@ def test_all_off_forgets_an_unreachable_once_answered(clock):
         psu(fake).all_off()
     assert set(ALL_OFFS[1:] + ["TIME CH1,OFF", "TIME CH2,OFF"]) <= set(fake.sent)
     assert "cannot be reached over" not in str(e.value) and "not sent" not in str(e.value)
+
+
+# ---- review findings -----------------------------------------------------------
+
+def test_all_off_with_replies_lost_after_one_unreachable_sends_everything(clock):  # F1 (b)
+    class LostAfter(Dead):
+        def read(self, timeout=None):
+            self._reply = None
+            self.clock.sleep(5)
+            raise NoReply("no reply")
+
+    left = [1]
+    fake = LostAfter(clock, lambda line: bool(left) and bool(left.pop()))
+    fake.out = {1: True, 2: True, 3: True}
+    with pytest.raises(SupplyError) as e:
+        psu(fake).all_off()
+    for cmd in ALL_OFFS + ["TIME CH1,OFF", "TIME CH2,OFF"]:
+        assert fake.sent.count(cmd) == 2
+    assert not any(fake.out.values())
+    assert "not sent" not in str(e.value) and "cannot be reached over" not in str(e.value)
+
+
+class NoWrite(FakeSupply):
+    """OUTP commands (all, or OFF only) never leave."""
+
+    def __init__(self, only="OUTP"):
+        super().__init__()
+        self.only, self.tried = only, []
+
+    def write(self, line):
+        self.tried.append(line)
+        if line.startswith(self.only) and line.endswith("OFF"):
+            raise Unreachable("cannot connect to the supply")
+        super().write(line)
+
+
+@pytest.mark.parametrize("ch", [1, 2, 3])
+def test_off_that_never_left_is_not_called_sent(clock, ch):  # F2
+    fake = NoWrite()
+    fake.out[ch] = True
+    with pytest.raises(SupplyError, match="may not have been sent.*cannot connect to the supply") as e:
+        psu(fake).output(ch, False)
+    assert "OFF was sent" not in str(e.value)
+    assert fake.tried.count(f"OUTP CH{ch},OFF") == 2  # F5: two attempts
+
+
+def test_ch3_on_clean_up_that_never_left_is_not_called_sent():  # F2, F5
+    class NoCh3(NoWrite):
+        def write(self, line):
+            if line == "OUTP CH3,ON":
+                raise TransportError("write failed")
+            super().write(line)
+
+    fake = NoCh3("OUTP CH3")
+    with pytest.raises(SupplyError, match="CH3 may be on.*may not have been sent.*cannot connect") as e:
+        psu(fake).output(3, True)
+    assert "OFF was sent" not in str(e.value)
+    assert fake.tried.count("OUTP CH3,OFF") == 2
+
+
+def test_stray_status_reply_is_not_reported_as_a_trip(clock):  # F3
+    class Stray(FakeSupply):
+        def write(self, line):
+            if line == "OUTP CH1,OFF":
+                raise TransportError("write failed")
+            super().write(line)
+            if line == "SYST:STAT?" and self.out[1]:
+                self._reply = "1"
+
+    fake = Stray()
+    with pytest.raises(SupplyError) as e:
+        psu(fake).output(1, True)
+    assert fake.out[1]
+    assert "over-current" not in str(e.value) and "sending OFF also failed" in str(e.value)

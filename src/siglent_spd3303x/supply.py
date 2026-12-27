@@ -678,6 +678,22 @@ class SPD3303X:
         or a set that went wrong, between setting the values and switching on.
         In series or parallel mode they apply to CH1, which CH2 follows."""
         _channel(ch, (1, 2, 3))
+
+        def send_off() -> tuple[bool, str]:  # two attempts; (acknowledged, what is known)
+            sent, cause = False, None
+            for _ in range(2):
+                try:
+                    self.write(f"OUTP CH{ch},OFF")
+                    return True, "acknowledged"
+                except Exception as e:
+                    # these two come after the command left; others may come before
+                    sent = sent or isinstance(e, (NoReply, SupplyError))
+                    cause = e
+            if not sent:
+                return False, f"not acknowledged and may not have been sent ({cause})"
+            # CH1/CH2's message already carries what the confirming read said; CH3 has none
+            return False, "sent but not acknowledged" + (f" ({cause})" if ch == 3 else "")
+
         if ch == 3:
             if on and (expect_volts is not None or expect_amps is not None):
                 raise SupplyError("CH3's level comes from a front-panel switch and cannot be read, "
@@ -688,15 +704,16 @@ class SPD3303X:
                 try:
                     self.write("OUTP CH3,ON")
                 except BaseException as e:  # it may have been carried out all the same
-                    acked = self._try_write("OUTP CH3,OFF", attempts=2)
+                    _, sent = send_off()
                     if not isinstance(e, Exception):
                         raise
-                    sent = "acknowledged" if acked else "sent but not acknowledged"
                     raise SupplyError(f"switching CH3 on could not be confirmed ({e}). CH3 may be on: "
                                       f"check its indicator. OFF was {sent}") from e
-            elif not self._try_write("OUTP CH3,OFF", attempts=2):
-                raise SupplyError("switching CH3 off failed: OFF was sent but not acknowledged. CH3 may "
-                                  "still be on: check its indicator")
+            else:
+                acked, sent = send_off()
+                if not acked:
+                    raise SupplyError(f"switching CH3 off failed: OFF was {sent}. CH3 may still be on: "
+                                      "check its indicator")
             return {"channel": "CH3", "output": on, "confirmed": False,
                     "note": "CH3 has no remote status; its level is the front-panel 2.5/3.3/5 V switch"}
         st = None
@@ -753,7 +770,7 @@ class SPD3303X:
                     raise SupplyError(f"{tripped}; {after}") from e
                 raise SupplyError(f"switching CH{ch} on failed ({e}); {after}, check the front panel") from e
         else:
-            acked = self._try_write(f"OUTP CH{ch},OFF", attempts=2)
+            acked, sent = send_off()
             failure = None
             try:
                 st = self._await_output((1, 2) if coupled else (ch,), False)
@@ -772,7 +789,8 @@ class SPD3303X:
                     raise SupplyError(f"the supply is in {st.tracking} mode, where CH1's output switches "
                                       "both channels: this OFF did nothing. Switch CH1 off") from failure
             if failure is not None:
-                sent = "acknowledged by the supply" if acked else "sent but not acknowledged"
+                if acked:
+                    sent = "acknowledged by the supply"
                 raise SupplyError(f"switching CH{ch} off could not be confirmed ({failure}); OFF was "
                                   f"{sent}; its state is unknown: check the front panel") from failure
         notes = []
@@ -879,6 +897,8 @@ class SPD3303X:
 
         try:
             st = self.status()
+            if st.tracking not in _TRACK_CODE:  # a stray reply, not a status
+                return None
             chans = (1, 2) if st.tracking == "series" else (ch,)
             hits = [c for c in chans if marked(st, c) and not (before is not None and marked(before, c))]
             if not hits:
@@ -932,9 +952,8 @@ class SPD3303X:
                     unreachable = False
                     return
                 except Exception as e:
-                    if isinstance(e, Unreachable):
-                        unreachable = True
-                    elif not last:
+                    unreachable = isinstance(e, Unreachable)  # anything else: a connection was open
+                    if not unreachable and not last:
                         continue
                     problems.append(f"{cmd}: {e}")
                     return
@@ -946,10 +965,7 @@ class SPD3303X:
             try:
                 st = query()
             except Exception as e:
-                if isinstance(e, Unreachable):
-                    unreachable = True
-                elif isinstance(e, SupplyError):  # the supply did answer
-                    unreachable = False
+                unreachable = isinstance(e, Unreachable)
                 problems.append(f"{what}: {e}")
                 return None
             unreachable = False
