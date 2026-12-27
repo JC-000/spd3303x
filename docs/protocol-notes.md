@@ -43,6 +43,13 @@ are unknown).
   (`"SPD3X…\0\0\0\0"`). The driver strips both.
 - No kernel driver claims it on macOS, so libusb can claim interface 0 directly.
   No VISA install is needed.
+- The driver starts its USBTMC reply tags at a random value on every connection,
+  so that a late reply to an earlier connection is unlikely to match. Whether a
+  late reply survives closing and reopening the supply is not verified.
+- A reply shorter than its header announces is an error. That the header's size
+  field never exceeds the bytes the supply delivers is not verified. With a
+  supply chosen by serial number, another one whose serial cannot be read is
+  passed over.
 
 ## Commands and replies
 
@@ -278,7 +285,8 @@ Verified with marker values (`*SAV n`, everything changed, `*RCL n`):
 - `*SAV 0`, `*SAV 6`, `*RCL 0` and `*RCL 6` log no error either. The driver
   only sends 1-5.
 - Because a recall can change the tracking mode, the MCP server ends approvals
-  when it does, as `spd_tracking` does.
+  when it does, as `spd_tracking` does, and also when a recall fails after it
+  was sent.
 
 ## LAN
 
@@ -291,7 +299,9 @@ Verified with marker values (`*SAV n`, everything changed, `*RCL n`):
   the driver opens the socket at the first write, checks each new connection
   answers `*OPC?` (retrying for a few seconds), and after a missed reply drops
   the connection, so that a late reply cannot be read as the answer to the
-  next query.
+  next query. A new connection is used only after a reply line that is exactly
+  `1` to that `*OPC?`; other lines received before it are dropped. Whether the
+  supply ever delivers an old reply on a new connection is not verified.
 - The LAN port **only links at 10 Mb/s** (10baseT full duplex). See
   [lan.md](lan.md).
 - `IP?`, `MASK?`, `GATE?`, `DHCP?` (reply `DHCP:ON`/`DHCP:OFF`). `IP?` reads

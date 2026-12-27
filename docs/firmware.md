@@ -28,6 +28,10 @@ Some things to know:
   may list other builds.
 - **Fails rather than guesses.** If Siglent redesigns the page and no release for
   the model can be found, the check gives an error instead of an answer.
+- **Bounded.** It reads at most 2 MB of the page and gives up if the page body is
+  not downloaded within 20 s; a larger or cut-off page is an error. The time is
+  checked between reads of the body, so a stalled read can add up to another
+  20 s, and slowly arriving headers or chunk framing are limited only per read.
 
 ## Installing an update
 
@@ -52,8 +56,8 @@ If you do update with EasyPower:
 - **Don't interrupt it.** Failed updates have left units with a blank screen.
   Siglent's Quick Start documents a recovery mode for the SPD3303X: hold the
   knob pressed while switching the supply on, then choose "Firmware Mode" in
-  EasyPower's upgrade dialog. EasyPower updates over USB (USBTMC) or LAN
-  (VXI-11), with a `.ADS` file.
+  EasyPower's upgrade dialog. EasyPower updates over USB (USBTMC), with a `.ADS`
+  file.
 
 Sources: Siglent's
 [release notes](https://siglentna.com/download/5358/) and
