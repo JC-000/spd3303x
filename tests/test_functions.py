@@ -1,6 +1,7 @@
 """OCP, timer, front panel and LAN settings against the simulated supply,
 which models the behaviour verified on hardware (see docs/protocol-notes.md)."""
 
+import contextlib
 import socket
 import threading
 
@@ -154,7 +155,7 @@ def test_tcp_late_reply_is_not_read_as_the_next_answer():
     missed, sent_late = threading.Event(), threading.Event()
 
     def serve(conn):
-        with conn, conn.makefile("rb") as lines:
+        with conn, contextlib.suppress(OSError), conn.makefile("rb") as lines:  # the client may reset
             for line in lines:
                 if line == b"SLOW?\n":
                     missed.wait(10)  # only once the client has given up

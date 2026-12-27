@@ -92,3 +92,15 @@ def test_display_wave_shows_or_hides_the_graph(cl, wave, shown):  # kills C17
     cl.wave[1] = not shown
     assert cli.main(["display", "1", "--wave", wave]) == 0
     assert cl.wave[1] is shown
+
+
+def test_alloff_switches_every_output_off_and_stops_the_timers(cl):
+    cl.out, cl.timer = {1: True, 2: True, 3: True}, {1: False, 2: True}
+    assert cli.main(["alloff"]) == 0
+    assert not any(cl.out.values()) and not any(cl.timer.values())
+
+
+def test_measure_reads_the_channel_asked_for(cl, capsys):
+    cl.out[2], cl.sp[2] = True, [10, 0.1]
+    assert cli.main(["measure", "2"]) == 0
+    assert "10.0" in capsys.readouterr().out

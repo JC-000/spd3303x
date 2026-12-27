@@ -21,12 +21,14 @@ class FakeSupply(Transport):
     They use supply.py's clock, so the `clock` fixture drives them."""
 
     name = "fake"
-    # an output, timer or tracking change shows in SYST:STAT? this long after the command (hardware: ~0.1 s)
+    # an output, timer, tracking or waveform change shows in SYST:STAT? this long after the command (hardware: ~0.1 s)
     status_delay_s = 0.0
     # an over-current trip happens this long after switch-on (hardware: up to ~0.3 s)
     trip_delay_s = 0.0
     # a running timer program moves through its steps and ends; switching a paused one on moves on a step
     timer_advances = False
+    # set by a parallel-mode trip: OFF does not clear the CC flags while the message shows
+    cc_held = False
 
     def __init__(self):
         self.sp = {1: [0.0, 0.0], 2: [0.0, 0.0]}
@@ -91,7 +93,7 @@ class FakeSupply(Transport):
     def write(self, line):
         self.sent.append(line)
         self.advance()
-        before = self.stat() if self.status_delay_s and line.startswith(("OUTP CH", "OUTP:TRACK", "TIME CH")) else None
+        before = self.stat() if self.status_delay_s and line.startswith(("OUTP CH", "OUTP:TRACK", "OUTP:WAVE", "TIME CH")) else None
         self._handle(line)
         if before is not None and self.stat() != before:
             self._lagging = (self.now() + self.status_delay_s, before)
@@ -179,7 +181,7 @@ class FakeSupply(Transport):
                         self._pending_trip = ch
                     else:
                         self._cut(ch)
-                elif not on and ch in (1, 2):
+                elif not on and ch in (1, 2) and not (self.cc_held and self.ocp_message):
                     self.cc_flag[ch] = False
         elif m := re.fullmatch(r"OUTP:TRACK ([012])", line):
             self.track = int(m[1])

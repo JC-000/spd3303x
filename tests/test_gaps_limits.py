@@ -353,3 +353,10 @@ def test_dhcp_that_does_not_change_is_an_error(clock):  # noqa: F811  kills S106
     ignoring(supply, "DHCP ON")
     with pytest.raises(SupplyError, match="not as set: dhcp"):
         psu(supply).set_lan(dhcp=True)
+
+
+def test_ch1s_own_current_cap_wins_over_the_shared_one(monkeypatch):  # kills S04
+    monkeypatch.setenv("SPD3303X_MAX_AMPS", "2")
+    monkeypatch.setenv("SPD3303X_CH1_MAX_AMPS", "0.3")
+    limits = Limits.from_env()
+    assert (limits.ch1_amps, limits.ch2_amps) == (0.3, 2)

@@ -268,3 +268,21 @@ def test_ch2s_ocp_is_ignored_in_parallel_mode(clock):  # noqa: F811
     supply.sp = {1: [10, 0.5], 2: [10, 0.5]}
     assert psu(supply).output(1, True)["output"] is True
     assert supply.out[1] and supply.out[2]
+
+
+def test_the_waveform_display_is_polled_until_it_shows(clock):  # noqa: F811
+    supply = FakeSupply()
+    supply.status_delay_s = 0.1
+    assert SPD3303X(supply, settle_s=0, confirm_s=1.5).waveform_display(1, True).channel(1).waveform_display
+
+
+def test_a_parallel_trip_leaves_both_cc_flags_set_after_off(clock):  # noqa: F811
+    supply = LoadFake(ohms=100)
+    supply.track, supply.ocp[1] = 2, 0.05
+    supply.sp = {1: [10, 0.5], 2: [10, 0.5]}
+    supply.write("OUTP CH1,ON")
+    supply.write("SYST:STAT?")
+    assert supply.read() == "0xb"
+    supply.write("OUTP CH1,OFF")
+    supply.write("SYST:STAT?")
+    assert supply.read() == "0xb"

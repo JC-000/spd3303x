@@ -3,7 +3,7 @@
 import pytest
 
 from siglent_spd3303x.supply import SupplyError
-from siglent_spd3303x.transport import TransportError
+from siglent_spd3303x.transport import NoReply, TransportError
 
 from test_supply import FakeSupply, psu
 
@@ -88,6 +88,8 @@ def test_all_off_without_a_status_still_sends_every_off_and_stops_the_timers(): 
     fake.write = silent
     with pytest.raises(SupplyError):
         psu(fake).all_off()
+    # CH2's timer stop also switches CH2 off, so look for the OFF commands themselves
+    assert {f"OUTP CH{ch},OFF" for ch in (1, 2, 3)} <= set(fake.sent)
     assert not any(fake.out.values()) and not fake.timer[2]
 
 
@@ -105,3 +107,31 @@ def test_all_off_reports_ch2_that_stays_on():  # kills S60
     ignoring(fake, "OUTP CH2,OFF")
     with pytest.raises(SupplyError):
         psu(fake).all_off()
+
+
+def test_all_off_does_not_believe_an_unknown_mode_after_stopping_the_timers():
+    fake = FakeSupply()
+    fake.timer[1] = True
+    stat = fake.stat
+    fake.stat = lambda: 0 if any(c.startswith("TIME CH") for c in fake.sent) else stat()
+    with pytest.raises(SupplyError):
+        psu(fake).all_off()
+
+
+def test_all_off_resends_ch3s_off_although_ch1s_keeps_failing():
+    fake = FakeSupply()
+    fake.out[3] = True
+    write, tries = fake.write, []
+
+    def lossy(line):
+        if line == "OUTP CH1,OFF":
+            raise NoReply("lost")
+        if line == "OUTP CH3,OFF" and len(tries) < 2:
+            tries.append(line)
+            raise NoReply("lost")
+        write(line)
+
+    fake.write = lossy
+    with pytest.raises(SupplyError):
+        psu(fake).all_off()
+    assert not fake.out[3]

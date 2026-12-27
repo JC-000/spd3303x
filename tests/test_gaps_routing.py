@@ -170,3 +170,27 @@ def test_spd_status_shows_cap_overrides_and_limits_apart(fake):  # noqa: F811  k
 def test_spd_errors_returns_the_queue(fake):  # noqa: F811  kills M33
     fake.errors = ["-113,x"]
     assert srv.spd_errors() == {"errors": ["-113,x"]}
+
+
+# ---- the output state that is reported -----------------------------------
+
+@pytest.mark.parametrize("live", [1, 2])
+def test_set_and_ocp_report_the_channels_own_output(fake, live):  # noqa: F811  kills X17
+    fake.out[live] = True
+    for ch in (1, 2):
+        assert run(srv.spd_set(ch, Ctx(), volts=3))["output"] is (ch == live)
+        assert run(srv.spd_ocp(ch, 1, Ctx()))["output"] is (ch == live)
+
+
+def test_status_shows_each_channels_own_output_and_setpoint(fake):  # noqa: F811
+    fake.out[2], fake.sp = True, {1: [1.0, 0.1], 2: [4.0, 0.2]}
+    channels = srv.spd_status()["channels"]
+    assert [channels[c]["output"] for c in ("CH1", "CH2")] == [False, True]
+    assert [channels[c]["set_volts"] for c in ("CH1", "CH2")] == [1.0, 4.0]
+
+
+@pytest.mark.parametrize("live", [1, 2])
+def test_timer_get_reports_the_channels_own_state(fake, live):  # noqa: F811
+    fake.timer[live] = fake.out[live] = True
+    for ch in (1, 2):
+        assert srv.spd_timer_get(ch)["timer"] == ("running" if ch == live else "off")

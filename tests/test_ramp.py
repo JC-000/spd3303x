@@ -20,11 +20,13 @@ class LoadFake(FakeSupply):
     reaches its setting. In series mode either channel's setting switches both
     outputs off (verified). In parallel mode CH2's setting is ignored, the CC
     flags are set whenever the outputs are on and CH1 reads the combined
-    current (verified)."""
+    current; after a trip both flags stay set until the message is cleared
+    (verified)."""
 
     # False: a series trip leaves no CC flag (status 0xc, as recorded after the
-    # verified series trips; BENCH X9 has not settled what CH2's trip reads)
-    series_trip_cc = True
+    # verified series trips). True: the other variant, since BENCH X9 has not
+    # settled what CH2's trip reads
+    series_trip_cc = False
 
     def __init__(self, ohms=2000.0):
         super().__init__()
@@ -49,7 +51,11 @@ class LoadFake(FakeSupply):
                 self.out[ch] = False
                 if self.track:
                     self.out[1] = self.out[2] = False
-                self.cc_flag[ch] = self.track != 1 or self.series_trip_cc
+                if self.track == 2:
+                    self.cc_flag = {1: True, 2: True}
+                    self.cc_held = True
+                else:
+                    self.cc_flag[ch] = self.track == 0 or self.series_trip_cc
                 self.ocp_message = True
 
     def stat(self):
