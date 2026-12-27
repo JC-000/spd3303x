@@ -17,8 +17,14 @@ from test_supply import FakeSupply, psu
 class LoadFake(FakeSupply):
     """A resistor on each channel: the current is V/R up to the limit (then CC),
     and over-current protection switches the output off when the current
-    reaches its setting. In parallel mode the CC flags are set whenever the
-    outputs are on (verified) and CH1 reads the combined current."""
+    reaches its setting. In series mode either channel's setting switches both
+    outputs off (verified). In parallel mode CH2's setting is ignored, the CC
+    flags are set whenever the outputs are on and CH1 reads the combined
+    current (verified)."""
+
+    # False: a series trip leaves no CC flag (status 0xc, as recorded after the
+    # verified series trips; BENCH X9 has not settled what CH2's trip reads)
+    series_trip_cc = True
 
     def __init__(self, ohms=2000.0):
         super().__init__()
@@ -35,11 +41,15 @@ class LoadFake(FakeSupply):
 
     def trip(self):
         for ch in (1, 2):
+            if self.track == 2 and ch == 2:
+                continue
+            if self.trip_delay_s and self.now() < self.on_since[ch] + self.trip_delay_s:
+                continue
             if self.out[ch] and self.amps(ch) >= self.ocp[ch]:
                 self.out[ch] = False
-                if self.track and ch == 1:
-                    self.out[2] = False
-                self.cc_flag[ch] = True
+                if self.track:
+                    self.out[1] = self.out[2] = False
+                self.cc_flag[ch] = self.track != 1 or self.series_trip_cc
                 self.ocp_message = True
 
     def stat(self):
@@ -53,6 +63,7 @@ class LoadFake(FakeSupply):
     def write(self, line):
         if m := re.fullmatch(r"MEAS:CURR\? CH([12])", line):
             self.sent.append(line)
+            self.advance()
             self.trip()
             self._reply = f"{self.amps(int(m[1])):.3f}"
             return

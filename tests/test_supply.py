@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+from siglent_spd3303x import supply as supply_mod
 from siglent_spd3303x.supply import SPD3303X, LimitError, Limits, Status, SupplyError
 from siglent_spd3303x.transport import NoReply, Transport
 
@@ -14,9 +15,18 @@ from siglent_spd3303x.transport import NoReply, Transport
 class FakeSupply(Transport):
     """Models the behaviour seen on hardware: setpoints out of range are
     silently ignored, unknown queries get no reply, status bits per the
-    programming guide (tracking bits verified on a real unit)."""
+    programming guide (tracking bits verified on a real unit).
+
+    The delays and the advancing timer are off unless a test turns them on.
+    They use supply.py's clock, so the `clock` fixture drives them."""
 
     name = "fake"
+    # an output, timer or tracking change shows in SYST:STAT? this long after the command (hardware: ~0.1 s)
+    status_delay_s = 0.0
+    # an over-current trip happens this long after switch-on (hardware: up to ~0.3 s)
+    trip_delay_s = 0.0
+    # a running timer program moves through its steps and ends; switching a paused one on moves on a step
+    timer_advances = False
 
     def __init__(self):
         self.sp = {1: [0.0, 0.0], 2: [0.0, 0.0]}
@@ -36,14 +46,57 @@ class FakeSupply(Transport):
         self.cc_flag = {1: False, 2: False}
         self.mem: dict = {}
         self.lan = {"IP": "169.254.100.10", "MASK": "255.255.0.0", "GATE": "0.0.0.0", "DHCP": False}
+        self.on_since = {1: 0.0, 2: 0.0}
+        self.step = {1: 0, 2: 0}  # the timer step in force (index into self.steps[ch])
+        self.step_since = {1: 0.0, 2: 0.0}
+        self._lagging: tuple[float, int] | None = None  # (until, the register before the change)
+        self._pending_trip: int | None = None
 
     def stat(self) -> int:
         bits = {0: 0b01, 1: 0b11, 2: 0b10}[self.track] << 2
         return (bits | self.cc_flag[1] | self.cc_flag[2] << 1 | self.out[1] << 4 | self.out[2] << 5 | self.timer[1] << 6 | self.timer[2] << 7
                 | self.wave[1] << 8 | self.wave[2] << 9)
 
+    def now(self) -> float:
+        return supply_mod.time.monotonic()
+
+    def advance(self):
+        """What has happened by itself since the last command."""
+        if (ch := self._pending_trip) is not None and self.now() >= self.on_since[ch] + self.trip_delay_s:
+            self._pending_trip = None
+            if self.out[ch]:
+                self._cut(ch)
+        if not self.timer_advances:
+            return
+        for ch in (1, 2):
+            while self.timer[ch] and self.out[ch]:
+                seconds = self.steps[ch][self.step[ch]][2]
+                if self.now() < self.step_since[ch] + seconds:
+                    break
+                self._next_step(ch, self.step_since[ch] + seconds)
+
+    def _next_step(self, ch, since):
+        later = [i for i in range(self.step[ch] + 1, 5) if self.steps[ch][i][2] > 0]
+        if not later:  # the program has ended: the setpoints stay at the last step's
+            self.timer[ch] = self.out[ch] = False
+            return
+        self.step[ch], self.step_since[ch] = later[0], since
+        self.sp[ch] = self.steps[ch][later[0]][:2]
+
+    def _cut(self, ch):
+        self.out[ch] = False
+        self.cc_flag[ch] = True  # verified: 0x5 after a CH1 trip
+        self.ocp_message = True
+
     def write(self, line):
         self.sent.append(line)
+        self.advance()
+        before = self.stat() if self.status_delay_s and line.startswith(("OUTP CH", "OUTP:TRACK", "TIME CH")) else None
+        self._handle(line)
+        if before is not None and self.stat() != before:
+            self._lagging = (self.now() + self.status_delay_s, before)
+
+    def _handle(self, line):
         if m := re.fullmatch(r"CH([12]):OCP (-?)([\d.]+)", line):
             if float(m[3]) <= 3.5:  # verified: the minus sign is dropped, > 3.5 ignored
                 self.ocp[int(m[1])] = round(float(m[3]), 3)
@@ -73,8 +126,10 @@ class FakeSupply(Transport):
             self.timer[ch] = on
             self.out[ch] = on  # starting switches the output on, stopping switches it off
             if on:
-                first = next(s for s in self.steps[ch] if s[2] > 0)
+                index, first = next((i, s) for i, s in enumerate(self.steps[ch]) if s[2] > 0)
                 self.sp[ch] = [first[0], first[1]]
+                self.step[ch], self.step_since[ch] = index, self.now()
+                self.on_since[ch] = self.now()
         elif m := re.fullmatch(r"\*(SAV|RCL) (\d+)", line):
             # verified: a slot holds setpoints, OCP, timer steps and the tracking
             # mode, not outputs; an empty slot or one outside 1-5 does nothing
@@ -87,7 +142,7 @@ class FakeSupply(Transport):
                     setattr(self, k, v)
         elif line == "*OPC?":
             if self.ocp_message and self.sent[-2:-1] and not self.sent[-2].endswith("?"):
-                time.sleep(0.1)  # stands in for the ~2 s each write takes under the message
+                supply_mod.time.sleep(0.1)  # stands in for the ~2 s each write takes under the message
             self._reply = "1"
         elif line == "SYST:ERR?":
             self._reply = self.errors.pop(0) if self.errors else "+0, No error"
@@ -111,13 +166,19 @@ class FakeSupply(Transport):
             if self.track and ch == 2:
                 self.errors.append("-108,Parameter not allowed,")
             elif not self.ignore_output:
+                was_on = self.out[ch]
                 self.out[ch] = on
                 if self.track and ch == 1:
                     self.out[2] = on
+                if on and not was_on and ch in (1, 2):
+                    self.on_since.update({c: self.now() for c in ((1, 2) if self.track else (ch,))})
+                    if self.timer_advances and self.timer[ch]:  # resumes on the next step
+                        self._next_step(ch, self.now())
                 if on and ch in (1, 2) and self.trip_on_switch_on:
-                    self.out[ch] = False
-                    self.cc_flag[ch] = True  # verified: 0x5 after a CH1 trip
-                    self.ocp_message = True
+                    if self.trip_delay_s:
+                        self._pending_trip = ch
+                    else:
+                        self._cut(ch)
                 elif not on and ch in (1, 2):
                     self.cc_flag[ch] = False
         elif m := re.fullmatch(r"OUTP:TRACK ([012])", line):
@@ -129,7 +190,10 @@ class FakeSupply(Transport):
             v = self.sp[ch][0] if self.out[ch] else 0.0
             self._reply = {"VOLT": f"{v:.3f}", "CURR": "0.000", "POWE": "0.000"}[m[1]]
         elif line == "SYST:STAT?":
-            self._reply = f"0x{self.stat():x}"
+            register = self.stat()
+            if self._lagging and self.now() < self._lagging[0]:
+                register = self._lagging[1]
+            self._reply = f"0x{register:x}"
         elif line == "*IDN?":
             self._reply = "Siglent Technologies,SPD3303X,SPDTEST,1.01.01.03.12R2 V6.3"
         elif line.endswith("?"):

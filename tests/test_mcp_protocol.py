@@ -19,6 +19,7 @@ from mcp.types import ElicitationCapability, ElicitResult, UrlElicitationCapabil
 import siglent_spd3303x.mcp_server as srv
 from siglent_spd3303x.supply import SPD3303X
 
+from test_ramp import clock  # noqa: F401 (fixture)
 from test_supply import FakeSupply
 
 OLD, NEW = "2025-11-25", "2026-07-28"
@@ -115,8 +116,8 @@ TOOLS = [
 @BOTH
 @pytest.mark.parametrize("tool, arguments, prepare, done", TOOLS, ids=[t[0] for t in TOOLS])
 @pytest.mark.parametrize("answer", [True, "decline", "cancel", False])
-def test_every_tool_asks_before_changing_anything(fake, monkeypatch, version, tool, arguments, prepare, done,
-                                                  answer):
+def test_every_tool_asks_before_changing_anything(fake, clock, monkeypatch, version, tool, arguments,  # noqa: F811
+                                                  prepare, done, answer):
     if prepare == "ocp":  # a required OCP, raised while the output is on
         monkeypatch.setenv("SPD3303X_CH1_MAX_OCP", "1")
         fake.ocp[1], fake.sp[1], fake.out[1] = 0.5, [3.0, 0.1], True
@@ -429,7 +430,7 @@ OPEN = [("spd_output", {"channel": 1, "on": True}, _high_setpoint),  # an approv
 
 @BOTH
 @pytest.mark.parametrize("tool, arguments, prepare", OPEN, ids=[t[0] for t in OPEN])
-def test_all_off_cancels_an_open_question(fake, version, tool, arguments, prepare):
+def test_all_off_cancels_an_open_question(fake, clock, version, tool, arguments, prepare):  # noqa: F811
     if prepare:
         prepare(fake)
     found = state(fake)

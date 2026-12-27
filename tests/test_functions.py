@@ -3,13 +3,13 @@ which models the behaviour verified on hardware (see docs/protocol-notes.md)."""
 
 import socket
 import threading
-import time
 
 import pytest
 
 from siglent_spd3303x.supply import LimitError, SupplyError
 from siglent_spd3303x.transport import NoReply, TcpTransport
 
+from test_ramp import clock  # noqa: F401 (fixture)
 from test_supply import FakeSupply, psu
 
 
@@ -131,7 +131,7 @@ def test_lan_change_refused_over_lan(fake):
         psu(fake).set_lan(dhcp=True)
 
 
-def test_lan_static_needs_dhcp_off(fake):
+def test_lan_static_needs_dhcp_off(fake, clock):  # noqa: F811
     fake.lan["DHCP"] = True
     with pytest.raises(SupplyError, match="DHCP off"):
         psu(fake).set_lan(ip="192.168.1.50")
@@ -151,34 +151,44 @@ def test_lan_bad_addresses_refused(fake, kw):
 
 def test_tcp_late_reply_is_not_read_as_the_next_answer():
     srv = socket.create_server(("127.0.0.1", 0))
+    missed, sent_late = threading.Event(), threading.Event()
+
+    def serve(conn):
+        with conn, conn.makefile("rb") as lines:
+            for line in lines:
+                if line == b"SLOW?\n":
+                    missed.wait(10)  # only once the client has given up
+                    try:
+                        conn.sendall(b"late\n")
+                    except OSError:
+                        pass
+                    sent_late.set()
+                elif line == b"*IDN?\n":
+                    conn.sendall(b"idn\n")
+                elif line == b"*OPC?\n":
+                    conn.sendall(b"1\n")
 
     def run():
-        for _ in range(2):  # the client reconnects after the missed reply
-            conn, _ = srv.accept()
-            buf = b""
-            with conn:
-                while chunk := conn.recv(4096):
-                    buf += chunk
-                    while b"\n" in buf:
-                        line, buf = buf.split(b"\n", 1)
-                        if line == b"SLOW?":
-                            time.sleep(0.5)
-                            conn.sendall(b"late\n")
-                        elif line == b"*IDN?":
-                            conn.sendall(b"idn\n")
-                        elif line == b"*OPC?":
-                            conn.sendall(b"1\n")
-        srv.close()
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=serve, args=(conn,), daemon=True).start()
 
     threading.Thread(target=run, daemon=True).start()
-    t = TcpTransport("127.0.0.1", srv.getsockname()[1], timeout=0.2, lock_timeout=1)
+    # a generous timeout for everything that is answered: only SLOW? may run out
+    t = TcpTransport("127.0.0.1", srv.getsockname()[1], timeout=5, lock_timeout=1)
     try:
         with pytest.raises(NoReply):
-            t.query("SLOW?")
-        time.sleep(0.6)  # the late reply has arrived on the old connection by now
+            t.query("SLOW?", timeout=0.2)
+        missed.set()
+        assert sent_late.wait(5)  # the late reply is on its way on the old connection
         assert t.query("*IDN?") == "idn"
     finally:
+        missed.set()
         t.close()
+        srv.close()
 
 
 def test_tcp_connects_only_when_something_is_sent():

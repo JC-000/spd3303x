@@ -13,6 +13,7 @@ import siglent_spd3303x.supply as supply_mod
 from siglent_spd3303x import cli
 from siglent_spd3303x.supply import SPD3303X, Limits, LimitError, SupplyError
 from test_mcp_overrides import Ctx
+from test_ramp import clock  # noqa: F401 (fixture)
 from test_supply import FakeSupply
 
 
@@ -136,7 +137,7 @@ def test_recall_warns_about_ch2_requirement_in_parallel(fake):
 
 # ---- ramp ------------------------------------------------------------------
 
-def test_ramp_stops_when_running_late(fake, monkeypatch):
+def test_ramp_stops_when_running_late(fake, monkeypatch, clock):  # noqa: F811
     monkeypatch.setattr(supply_mod, "RAMP_GRACE_S", 0.5)
     p = psu(fake)
     real = fake.write
@@ -144,7 +145,7 @@ def test_ramp_stops_when_running_late(fake, monkeypatch):
     def slow(line):
         real(line)
         if line.startswith("CH1:VOLT ") and not line.startswith("CH1:VOLT 0.000"):
-            time.sleep(2.0)
+            clock.sleep(2.0)
 
     fake.write = slow
     r = p.ramp(1, 3, 0.1, seconds=3, steps=3)
