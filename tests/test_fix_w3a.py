@@ -9,10 +9,12 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 import pytest
@@ -201,6 +203,33 @@ def test_stopping_stops_a_running_ramp(fake):
     assert not fake.out[1]
 
 
+def test_a_second_signal_during_the_first(monkeypatch):
+    """It must not re-enter Event.set, whose lock is not reentrant."""
+    sets, threads = [], []
+
+    class Stopping:
+        def set(self):
+            sets.append(True)
+            if len(sets) == 1:
+                srv._stop(signal.SIGTERM, None)
+
+        def clear(self):
+            pass  # the autouse fixture's reset
+
+    class Thread:
+        def __init__(self, **_):
+            threads.append(self)
+
+        def start(self):
+            pass  # never the real one: it ends the process
+
+    monkeypatch.setattr(srv, "_stop_seen", False)
+    monkeypatch.setattr(srv, "_stopping", Stopping())
+    monkeypatch.setattr(srv, "threading", SimpleNamespace(Thread=Thread))
+    srv._stop(signal.SIGTERM, None)
+    assert len(sets) == 1 and len(threads) == 1
+
+
 class Server:
     """tests/fake_mcp_server.py, spoken to in JSON-RPC over stdio."""
 
@@ -310,6 +339,33 @@ def test_two_all_offs_during_a_ramp_and_a_new_ramp_afterwards(fake, version):
             assert not r.is_error and fake.out[1] and fake.sp[1][0] == 12.0
 
     asyncio.run(go())
+
+
+@BOTH
+def test_all_off_just_as_a_ramp_starts(fake, version, monkeypatch):
+    """spd_all_off between _run's epoch check and the ramp's first check."""
+    real = anyio.from_thread.check_cancelled
+    offs = []
+
+    def all_off_first():
+        if not offs:
+            epoch = srv._epoch
+            offs.append(threading.Thread(target=srv.spd_all_off))
+            offs[0].start()
+            while srv._epoch == epoch:  # it then waits for the supply
+                time.sleep(0.01)
+        real()
+
+    monkeypatch.setattr(anyio.from_thread, "check_cancelled", all_off_first)
+
+    async def go():
+        async with client(version) as c:
+            r = await c.call_tool("spd_ramp", {**RAMP, "seconds": 2})
+            assert r.is_error and "spd_all_off" in r.content[0].text
+
+    asyncio.run(go())
+    offs[0].join(5)
+    assert not fake.out[1] and not [w for w in writes(fake) if w.startswith("CH1:VOLT ")]
 
 
 # ---- B9: a switch-on that overlapped spd_all_off --------------------------

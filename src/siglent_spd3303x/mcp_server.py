@@ -112,8 +112,10 @@ _live = False
 # Changed by spd_all_off. A question asked, or an answer to it not yet acted
 # on, is dead once this has moved. Compared under _lock.
 _epoch = 0
-# Set by SIGTERM/SIGINT: a running soft start stops, and nothing new starts.
+# Set by SIGTERM/SIGINT: a running soft start stops, and _run starts nothing
+# but a switch-off. Tools that do not go through _run are not held back.
 _stopping = threading.Event()
+_stop_seen = False  # tested before _stopping.set(), which a second signal must not re-enter
 STOP_WAIT_S = 5.0  # how long the exit waits for the call that holds the supply
 
 
@@ -621,14 +623,16 @@ async def spd_ramp(channel: Literal[1, 2], volts: float, amps: float, seconds: f
     `amps` are per channel (series: the output gets twice `volts`). Refused
     while 'Over current protect!' is on the screen; stops if the supply falls
     more than 10 s behind (it answers slowly). Cancelling the call, a client
-    disconnect, a server shutdown or spd_all_off stops the ramp and switches
-    the output off; the reply is then an error."""
+    disconnect, a server shutdown or spd_all_off stops a running ramp and
+    switches the output off; any reply is then an error. After the ramp's last
+    check, just before it ends, a cancel, disconnect or shutdown is too late:
+    the output stays on at `volts`. spd_output with on false does not stop a
+    running ramp (it waits, and gives up after 20 s): use spd_all_off."""
     if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and seconds > RAMP_MAX_S:
         raise ToolError(f"seconds must be at most {RAMP_MAX_S} here; split a longer ramp, or use the CLI")
+    started = _epoch  # when the request was made, so that no later spd_all_off is missed
 
     def action(psu: SPD3303X) -> dict:
-        started = _epoch  # under _lock
-
         def check() -> None:
             if _stopping.is_set():
                 raise SupplyError("the server is shutting down")
@@ -649,8 +653,11 @@ def spd_all_off() -> dict:
     otherwise resume at the next switch-on), and confirm CH1 and CH2 read off.
     Ends any approvals above the cap, and cancels any approval prompt still
     open: a later yes to it grants and runs nothing. It stops a soft start that
-    is running in this server, within about a second, and cancels requests
-    still waiting for the supply."""
+    is running in this server, within about a second. Requests still waiting
+    for the supply that would set a setpoint or OCP, switch on, store a timer
+    step or start a timer or soft start are cancelled. Waiting spd_tracking,
+    spd_save, spd_recall, spd_display and spd_lan_config calls are not, and
+    may still run afterwards."""
     _cancel_questions()  # at once, not after waiting for the supply
     ended = False
     try:
@@ -834,8 +841,10 @@ def _stop(signum: int, frame: object) -> None:
     thread waits for the call that holds the supply (a soft start sees
     _stopping and switches its output off) and then ends the process. Nothing is
     switched off here: an output that was on before stays on."""
-    if _stopping.is_set():
+    global _stop_seen
+    if _stop_seen:
         return
+    _stop_seen = True
     _stopping.set()
 
     def leave() -> None:
