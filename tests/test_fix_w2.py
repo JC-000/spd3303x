@@ -342,8 +342,9 @@ def test_recall_with_any_one_reply_lost():
             if "*RCL 1" in fake.sent:
                 said = ("recalling memory 1 could not be confirmed" if fake.lost == "*OPC?"
                         else "memory 1 was recalled")
-                assert said in str(e) and "all-off" in str(e), str(e)
-                assert "OUTP CH1,OFF" in fake.sent
+                assert said in str(e) and "as a precaution OFF was sent to CH1 and CH2" in str(e), str(e)
+                assert "OUTP CH1,OFF" in fake.sent and "OUTP CH2,OFF" in fake.sent
+                assert "OUTP CH3,OFF" not in fake.sent
             else:
                 assert fake.sp[1] == [0.0, 0.0]
         else:
@@ -360,7 +361,7 @@ def test_recall_that_was_never_sent_is_not_reported_as_done():
     fake = NoWrite()
     with pytest.raises(SupplyError) as e:
         psu(fake).recall(1)
-    assert "*RCL 1" not in fake.sent and "OUTP CH1,OFF" in fake.sent
+    assert "*RCL 1" not in fake.sent and "OUTP CH1,OFF" in fake.sent and "OUTP CH3,OFF" not in fake.sent
     assert str(e.value).startswith("recalling memory 1 could not be confirmed (USB write failed: timed out); "
                                    "it may have been carried out; ")
     assert "was recalled" not in str(e.value)
@@ -389,7 +390,7 @@ class SwitchesOn(LoadFake):
 
 def test_recall_that_switches_on_and_loses_the_status_switches_off():
     fake = SwitchesOn()
-    with pytest.raises(SupplyError, match="memory 1 was recalled.*read-back failed.*all-off"):
+    with pytest.raises(SupplyError, match="memory 1 was recalled.*read-back failed.*as a precaution"):
         psu(fake).recall(1)
     assert not fake.out[1]
 
@@ -411,10 +412,75 @@ def test_recall_interrupted_after_it_switched_on_switches_off():
     assert fake.pressed and not fake.out[1]
 
 
-def test_recall_reports_an_all_off_that_failed():
+def test_recall_reports_a_switch_off_that_could_not_be_confirmed():
     fake = SwitchesOn(stuck=True)
-    with pytest.raises(SupplyError, match="memory 1 was recalled.*all-off reported: .*Check the front panel"):
+    with pytest.raises(SupplyError) as e:
         psu(fake).recall(1)
+    assert str(e.value).endswith(
+        "OFF was acknowledged for CH1, but its state could not be read back: check the front panel; "
+        "OFF for CH2 was acknowledged"), str(e.value)
+
+
+class BothOn(LoadFake):
+    """*RCL switches `on` on (not seen on hardware), the next status is lost, and
+    the first `drop` OFF commands for CH2 never arrive."""
+
+    def __init__(self, on=(1, 2), drop=0):
+        super().__init__()
+        self.on, self.drop, self.lose_status = on, drop, False
+
+    def write(self, line):
+        if line == "OUTP CH2,OFF" and self.drop:
+            self.drop -= 1
+            self.sent.append(line)
+            raise TransportError("write failed")
+        super().write(line)
+        if line.startswith("*RCL"):
+            self.out.update({c: True for c in self.on})
+            self.lose_status = True
+
+    def read(self, timeout=None):
+        r = super().read(timeout)
+        if self.lose_status and self.sent[-1] == "SYST:STAT?":
+            self.lose_status = False
+            raise NoReply("no reply")
+        return r
+
+
+@pytest.mark.parametrize("on", [(1,), (2,), (1, 2)])
+@pytest.mark.parametrize("drop", [0, 2])
+def test_failed_recall_switches_off_ch1_and_ch2_and_leaves_ch3(on, drop):
+    fake = BothOn(on, drop)
+    fake.out[3] = True
+    with pytest.raises(SupplyError) as e:
+        psu(fake).recall(1)
+    assert fake.out == {1: False, 2: False, 3: True}
+    assert "OUTP CH3,OFF" not in fake.sent
+    assert str(e.value).endswith(
+        "as a precaution OFF was sent to CH1 and CH2 (not CH3, which a recall does not change): "
+        "CH1 and CH2 have been switched off (confirmed)"), str(e.value)
+
+
+def test_failed_recall_says_when_ch2_stays_on():
+    fake = BothOn((2,), drop=99)
+    with pytest.raises(SupplyError, match="CH2 STILL READS ON"):
+        psu(fake).recall(1)
+    assert fake.out[2]
+
+
+def test_interrupted_recall_leaves_ch3():
+    class CtrlC(BothOn):
+        def read(self, timeout=None):
+            if self.lose_status and self.sent[-1] == "SYST:STAT?":
+                self.lose_status = False
+                raise KeyboardInterrupt
+            return super().read(timeout)
+
+    fake = CtrlC()
+    fake.out[3] = True
+    with pytest.raises(KeyboardInterrupt):
+        psu(fake).recall(1)
+    assert fake.out == {1: False, 2: False, 3: True}
 
 
 def test_recall_that_switches_on_and_cannot_be_switched_off_says_both():
@@ -633,3 +699,23 @@ def test_lan_on_a_silent_supply_is_an_error():
         psu(Odd(queries)).lan()
     del queries["IP?"]
     assert psu(Odd(queries)).lan()["ip"] == "169.254.100.10"
+
+
+def test_failed_recall_on_a_dead_link_does_not_claim_a_switch_off():
+    class Dies(FakeSupply):
+        dead = False
+
+        def write(self, line):
+            if self.dead:
+                self.sent.append(line)
+                raise Unreachable("cannot connect to x")
+            super().write(line)
+            self.dead = line.startswith("*RCL")
+
+    fake = Dies()
+    with pytest.raises(SupplyError) as e:
+        psu(fake).recall(1)
+    assert "OUTP CH2,OFF" in fake.sent and "OUTP CH1,OFF" in fake.sent and "OUTP CH3,OFF" not in fake.sent
+    assert "have been switched off" not in str(e.value)
+    assert "the supply could not be reached" in str(e.value)
+    assert str(e.value).endswith("; OFF for CH2 was not acknowledged and may not have got there"), str(e.value)

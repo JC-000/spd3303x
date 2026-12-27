@@ -935,7 +935,8 @@ class SPD3303X:
         display or the selected channel; recalling an empty slot changes
         nothing. If the recall itself switches an output on, everything is
         switched off again, but only after the ~0.2 s it takes to notice. If
-        anything fails once *RCL has been sent, everything is switched off."""
+        anything fails or is interrupted once *RCL has been sent, CH1 and CH2
+        are switched off; CH3, which a recall does not change, is left as it is."""
         if slot not in range(1, 6):
             raise SupplyError("memory slot must be 1-5")
         before = self.status()
@@ -950,6 +951,22 @@ class SPD3303X:
             return ([self.setpoints(c) for c in (1, 2)], [self.ocp(c) for c in (1, 2)],
                     [self.timer_steps(c) for c in (1, 2)])
 
+        def off_ch1_ch2() -> str:  # not all_off: CH3 may be powering something
+            acked = False
+            for _ in range(2):  # again only if one still reads on
+                # The helper sends OFF to CH1 only, and reads both back.
+                acked = self._try_write("OUTP CH2,OFF", attempts=2) or acked
+                state, text = self._off_and_confirm(1, True)
+                if state != "on":
+                    break
+            if state == "off":
+                text = "CH1 and CH2 have been switched off (confirmed)"
+            elif state == "unconfirmed":
+                text += ("; OFF for CH2 was acknowledged" if acked else
+                         "; OFF for CH2 was not acknowledged and may not have got there")
+            return ("as a precaution OFF was sent to CH1 and CH2 (not CH3, which a recall does not change): "
+                    + text)
+
         held = contents()
         sent = False  # True once *RCL was acknowledged
         try:
@@ -961,20 +978,12 @@ class SPD3303X:
                 after = contents()
                 problems = self.recall_warnings(st)
         except Exception as e:
-            try:
-                self.all_off()
-                off = ("a precautionary all-off read CH1 and CH2 back as off (CH3 was sent off and "
-                       "cannot be read)")
-            except Exception as off_error:
-                off = f"the precautionary all-off reported: {off_error}"
+            off = off_ch1_ch2()
             what = (f"memory {slot} was recalled (*RCL was sent), but the read-back failed ({e})" if sent else
                     f"recalling memory {slot} could not be confirmed ({e}); it may have been carried out")
             raise SupplyError(f"{what}; {off}") from e
         except BaseException:  # Ctrl-C: the recall may still have switched an output on
-            try:
-                self.all_off()
-            except Exception:
-                pass  # the interrupt is what the caller has to see
+            off_ch1_ch2()  # the interrupt is what the caller has to see
             raise
         if st.any_output_on:
             switched = f"recalling memory {slot} switched an output on"
