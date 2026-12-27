@@ -2,7 +2,7 @@
 
 The supply never acknowledges a command and silently ignores an out-of-range
 setpoint, so every change here is validated before it is sent and read back
-(or confirmed from SYST:STAT?) afterwards. See README "Protocol notes".
+(or confirmed from SYST:STAT?) afterwards. See docs/protocol-notes.md.
 """
 
 from __future__ import annotations
@@ -20,6 +20,8 @@ from .transport import NoReply, Transport, Unreachable
 
 HW_MAX_VOLTS = 32.0
 HW_MAX_AMPS = 3.2
+HW_MAX_SERIES_VOLTS = 60.0  # across the series output, so 30 V per channel
+# BENCH X5: whether the supply itself refuses more than 30 V per channel in series mode has not been checked.
 CH3_VOLTS = (2.5, 3.3, 5.0)  # selected by the front-panel switch; not readable remotely
 OCP_OFF_AMPS = 3.5  # the default OCP setting, above the 3.2 A maximum: never trips
 RAMP_GRACE_S = 10.0  # how far past its planned time a soft start may run before it stops
@@ -70,8 +72,10 @@ class LimitError(SupplyError):
 
 def _env_float(name: str) -> float | None:
     raw = os.environ.get(name)
-    if raw in (None, ""):
+    if raw is None:
         return None
+    if not raw.strip():
+        raise SupplyError(f"${name} is set but empty: give a number, or remove it")
     try:
         value = float(raw)
     except ValueError as e:
@@ -165,7 +169,7 @@ class Limits:
         if self.series_total is not None:
             return self.series_total
         low = min(self.ch1_volts, self.ch2_volts)
-        return low if low < HW_MAX_VOLTS else 2 * HW_MAX_VOLTS
+        return low if low < HW_MAX_VOLTS else HW_MAX_SERIES_VOLTS
 
     def parallel_amps(self) -> float:
         """Limit on CH1+CH2 in parallel: the lower channel limit if either is
@@ -200,7 +204,7 @@ class Limits:
                 if getattr(out, key) is not None:  # no requirement stays no requirement
                     setattr(out, key, min(OCP_OFF_AMPS, max(getattr(out, key), float(value))))
             elif key == "series_total":
-                out.series_total = min(2 * HW_MAX_VOLTS, max(out.series_volts(), float(value)))
+                out.series_total = min(HW_MAX_SERIES_VOLTS, max(out.series_volts(), float(value)))
             elif key == "parallel_total":
                 out.parallel_total = min(2 * HW_MAX_AMPS, max(out.parallel_amps(), float(value)))
             elif key in hw:
@@ -301,14 +305,19 @@ class Reading:
 
 
 def _check_value(name: str, value: float, hw_max: float, limit: float, unit: str,
-                 raises: "Callable[[float], dict] | None" = None) -> float:
+                 raises: "Callable[[float], dict] | None" = None, series: bool = False) -> float:
     """Validate a setpoint and return it rounded to the supply's 1 mV / 1 mA
-    grid. The rounded value is what gets sent, so that is what is checked."""
+    grid. The rounded value is what gets sent, so that is what is checked.
+    `series` (a voltage in series mode): the hardware maximum is half the
+    series output's, which no approval can exceed."""
     if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
         raise LimitError(f"{name} must be a finite number")
     v = round(value, 3)
     if v < 0:
         raise LimitError(f"{name} must be >= 0 {unit}")
+    if series and v > HW_MAX_SERIES_VOLTS / 2 + 1e-9:
+        raise LimitError(f"{name} {v:g} {unit} is above the {HW_MAX_SERIES_VOLTS / 2:g} V per channel the supply "
+                         f"allows in series mode ({HW_MAX_SERIES_VOLTS:g} V across the output)")
     if v > hw_max + 1e-9:
         raise LimitError(f"{name} {v:g} {unit} is above the supply's {hw_max:g} {unit} maximum")
     if v > limit + 1e-9:
@@ -501,17 +510,42 @@ class SPD3303X:
     def snapshot(self) -> dict:
         """Everything readable in one call: status, setpoints, live readings."""
         st = self.status()
-        out = {"tracking": st.tracking, "status_raw": f"0x{st.raw:x}", "selected": self.selected(),
+        errors: list[str] = []
+        silent, stopped = 0, None  # unanswered reads in a row; why reading stopped
+
+        def read(name: str, fn: Callable):
+            nonlocal silent, stopped
+            if stopped:  # each further read would wait out the reply timeout
+                errors.append(f"{name}: not read ({stopped})")
+                return None
+            try:
+                value = fn()
+            except Exception as e:
+                errors.append(f"{name}: {e}")
+                silent = silent + 1 if isinstance(e, NoReply) else 0
+                if isinstance(e, Unreachable):
+                    stopped = "the supply could not be reached"
+                elif silent == 2:
+                    stopped = "two reads in a row went unanswered"
+                return None
+            silent = 0
+            return value
+
+        def number(ch: int, field_name: str, cmd: str) -> float | None:
+            return read(f"CH{ch} {field_name}", lambda: self._float(cmd))
+
+        out = {"tracking": st.tracking, "status_raw": f"0x{st.raw:x}", "selected": read("selected", self.selected),
                "channels": {}}
         for ch in (1, 2):
-            v, a = self.setpoints(ch)
-            r = self.measure(ch)
             cs = st.channel(ch)
             out["channels"][f"CH{ch}"] = {
                 "output": cs.output, "mode": cs.mode if cs.output else None,
-                "set_volts": v, "set_amps": a,
-                "volts": r.volts, "amps": r.amps, "watts": r.watts,
-                "ocp_amps": self.ocp(ch),
+                "set_volts": number(ch, "set_volts", f"CH{ch}:VOLT?"),
+                "set_amps": number(ch, "set_amps", f"CH{ch}:CURR?"),
+                "volts": number(ch, "volts", f"MEAS:VOLT? CH{ch}"),
+                "amps": number(ch, "amps", f"MEAS:CURR? CH{ch}"),
+                "watts": number(ch, "watts", f"MEAS:POWE? CH{ch}"),
+                "ocp_amps": read(f"CH{ch} ocp_amps", lambda: self.ocp(ch)),
                 "timer": ("running" if cs.output else "paused") if cs.timer else "off",
                 "waveform_display": cs.waveform_display,
             }
@@ -519,7 +553,7 @@ class SPD3303X:
                 out["channels"][f"CH{ch}"]["timer_note"] = (
                     "paused: switching this output on resumes the timer program")
         signs = []
-        if self.ocp_message_showing():
+        if read("ocp_message", self.ocp_message_showing):
             signs.append("commands are taking ~2 s")
         signs += [f"CH{c} is off with its CC flag set" for c in (1, 2)
                   if not st.channel(c).output and st.channel(c).mode == "CC"]
@@ -534,6 +568,8 @@ class SPD3303X:
         out["channels"]["CH3"] = {"output": None, "note": "CH3 state and level (2.5/3.3/5 V, "
                                   "front-panel switch) cannot be read remotely"}
         out["limits"] = self.limits.to_dict()
+        if errors:
+            out["errors"] = errors
         return out
 
     # ---- setpoints ------------------------------------------------------
@@ -574,7 +610,9 @@ class SPD3303X:
             changes.append(("VOLT", "voltage", "V", v))
         if a is not None:
             changes.append(("CURR", "current", "A", a))
-        if len(changes) == 2 and changes[1][3] < self.setpoints(ch)[1]:
+        # read before anything is written: afterwards only the changed values are read back
+        now = dict(zip(("VOLT", "CURR"), self.setpoints(ch)))
+        if len(changes) == 2 and changes[1][3] < now["CURR"]:
             changes.reverse()
         done: list[str] = []
         for cmd, word, unit, value in changes:
@@ -583,12 +621,14 @@ class SPD3303X:
                 self.write(f"CH{ch}:{cmd} {value:.3f}")
                 actual = self._float(f"CH{ch}:{cmd}?")
             except Exception as e:
-                raise SupplyError(f"setting CH{ch} {word} to {value:.3f} {unit} failed: {e}{applied}") from e
+                raise SupplyError(f"setting CH{ch} {word} to {value:.3f} {unit} could not be confirmed ({e}); "
+                                  f"it may have been applied: read it back{applied}") from e
             if abs(actual - value) > 0.0015:
                 raise SupplyError(f"CH{ch} {word} reads back {actual:.3f} {unit} after setting "
                                   f"{value:.3f} {unit}{applied}")
             done.append(f"{word} {actual:.3f} {unit}")
-        return self.setpoints(ch)
+            now[cmd] = actual
+        return now["VOLT"], now["CURR"]
 
     def _validated(self, ch: int, volts: float | None, amps: float | None,
                    st: Status) -> tuple[float | None, float | None]:
@@ -599,7 +639,8 @@ class SPD3303X:
         v = a = None
         if volts is not None:
             v = over.check(lambda: _check_value(f"CH{ch} voltage", volts, HW_MAX_VOLTS, v_lim, "V",
-                                                lambda x: _setpoint_raises(ch, "volts", x, st.tracking)))
+                                                lambda x: _setpoint_raises(ch, "volts", x, st.tracking),
+                                                series=st.tracking == "series"))
         if amps is not None:
             a = over.check(lambda: _check_value(f"CH{ch} current", amps, HW_MAX_AMPS, a_lim, "A",
                                                 lambda x: _setpoint_raises(ch, "amps", x, st.tracking)))
@@ -629,7 +670,8 @@ class SPD3303X:
         over = _Violations()
         for c, (v, a) in sp.items():
             over.check(lambda c=c, v=v: _check_value(f"CH{c} voltage setpoint", v, HW_MAX_VOLTS,
-                                                     self.limits.volts(c), "V", lambda x: {f"ch{c}_volts": x}))
+                                                     self.limits.volts(c), "V", lambda x: {f"ch{c}_volts": x},
+                                                     series=st.tracking == "series"))
             over.check(lambda c=c, a=a: _check_value(f"CH{c} current setpoint", a, HW_MAX_AMPS,
                                                      self.limits.amps(c), "A", lambda x: {f"ch{c}_amps": x}))
         if st.tracking == "series":
@@ -779,6 +821,10 @@ class SPD3303X:
             if need is None:
                 continue
             have = self.ocp(c)
+            if have < 0.001:  # BENCH X7: what an OCP of 0 A does has not been checked
+                raise LimitError(f"CH{c} over-current protection reads {have:g} A. Whether 0 A trips at once or "
+                                 f"never is not known for this supply, so it does not count as armed: set it "
+                                 f"between 0.001 A and {need:g} A")
             if have > need + 1e-9:
                 state = " (off)" if have > HW_MAX_AMPS else ""
                 where = " (in parallel mode CH1's setting guards both channels' terminals)" \
@@ -823,7 +869,7 @@ class SPD3303X:
         # panel may not
         for c in (1, 2) if st.tracking in ("series", "parallel") else (ch,):
             if st.channel(c).timer:
-                over.check(lambda c=c: self._check_timer_steps(c))
+                over.check(lambda c=c: self._check_timer_steps(c, tracking=st.tracking))
         over.done()
 
     def all_off(self) -> dict:
@@ -883,32 +929,81 @@ class SPD3303X:
         self.write(f"*SAV {slot}")
 
     def recall(self, slot: int) -> dict:
-        """Load a memory 1-5 (refused while CH1/CH2 is on). Verified: a slot
-        holds both channels' setpoints, OCP settings, timer steps and the
-        tracking mode, but not output states, the waveform display or the
-        selected channel; recalling an empty slot changes nothing. If the
-        recall itself switches an output on, everything is switched off again,
-        but only after the ~0.2 s it takes to notice."""
+        """Load a memory 1-5 (refused while CH1/CH2 is on or a timer program is
+        paused). Verified: a slot holds both channels' setpoints, OCP settings,
+        timer steps and the tracking mode, but not output states, the waveform
+        display or the selected channel; recalling an empty slot changes
+        nothing. If the recall itself switches an output on, everything is
+        switched off again, but only after the ~0.2 s it takes to notice. If
+        anything fails or is interrupted once *RCL has been sent, CH1 and CH2
+        are switched off; CH3, which a recall does not change, is left as it is."""
         if slot not in range(1, 6):
             raise SupplyError("memory slot must be 1-5")
         before = self.status()
         if before.any_output_on:
             raise SupplyError("switch CH1 and CH2 off before recalling a memory: it changes the setpoints")
-        self.write(f"*RCL {slot}")
-        time.sleep(0.2)
-        st = self.status()
+        # BENCH X4: whether a paused program survives a recall has not been checked.
+        if before.ch1.timer or before.ch2.timer:
+            raise SupplyError("a timer program is paused: stop it (timer off, or switch everything off) "
+                              "before recalling a memory")
+
+        def contents() -> tuple:  # what a slot holds, besides the tracking mode
+            return ([self.setpoints(c) for c in (1, 2)], [self.ocp(c) for c in (1, 2)],
+                    [self.timer_steps(c) for c in (1, 2)])
+
+        def off_ch1_ch2() -> str:  # not all_off: CH3 may be powering something
+            acked = False
+            for _ in range(2):  # again only if one still reads on
+                # The helper sends OFF to CH1 only, and reads both back.
+                acked = self._try_write("OUTP CH2,OFF", attempts=2) or acked
+                state, text = self._off_and_confirm(1, True)
+                if state != "on":
+                    break
+            if state == "off":
+                text = "CH1 and CH2 have been switched off (confirmed)"
+            elif state == "unconfirmed":
+                text += ("; OFF for CH2 was acknowledged" if acked else
+                         "; OFF for CH2 was not acknowledged and may not have got there")
+            return ("as a precaution OFF was sent to CH1 and CH2 (not CH3, which a recall does not change): "
+                    + text)
+
+        held = contents()
+        sent = False  # True once *RCL was acknowledged
+        try:
+            self.write(f"*RCL {slot}")
+            sent = True
+            time.sleep(0.2)
+            st = self.status()
+            if not st.any_output_on:
+                after = contents()
+                problems = self.recall_warnings(st)
+        except Exception as e:
+            off = off_ch1_ch2()
+            what = (f"memory {slot} was recalled (*RCL was sent), but the read-back failed ({e})" if sent else
+                    f"recalling memory {slot} could not be confirmed ({e}); it may have been carried out")
+            raise SupplyError(f"{what}; {off}") from e
+        except BaseException:  # Ctrl-C: the recall may still have switched an output on
+            off_ch1_ch2()  # the interrupt is what the caller has to see
+            raise
         if st.any_output_on:
-            self.all_off()
-            raise SupplyError(f"recalling memory {slot} switched an output on; all outputs are now off")
-        sp = {f"CH{c}": dict(zip(("set_volts", "set_amps"), self.setpoints(c))) for c in (1, 2)}
-        problems = self.recall_warnings(st)
-        ocp = {f"CH{c}": self.ocp(c) for c in (1, 2)}
+            switched = f"recalling memory {slot} switched an output on"
+            try:
+                self.all_off()
+            except Exception as e:
+                raise SupplyError(f"{switched}; {e}") from e
+            raise SupplyError(f"{switched}; all outputs are now off")
+        setpoints, ocps, _ = after
+        sp = {f"CH{c}": dict(zip(("set_volts", "set_amps"), setpoints[c - 1])) for c in (1, 2)}
+        ocp = {f"CH{c}": ocps[c - 1] for c in (1, 2)}
+        note = "the recall also restored the slot's timer steps (see timer_get)"
+        if st.tracking == before.tracking and after == held:
+            note = f"nothing changed: memory {slot} may be empty, or it holds the settings already in force"
         result = {"slot": slot, "tracking": st.tracking, "tracking_changed": st.tracking != before.tracking,
-                  **sp, "ocp_amps": ocp,
-                  "note": "the recall also restored the slot's timer steps (see timer_get)"}
+                  **sp, "ocp_amps": ocp, "note": note}
         if problems:
             result["warning"] = ("recalled setpoints break the limits (" + "; ".join(problems)
-                                 + "); switching on will be refused until they are lowered")
+                                 + "); switching on will be refused, or ask for approval where the user can "
+                                 "allow it, until they are corrected")
         return result
 
     def recall_warnings(self, st: Status) -> list[str]:
@@ -924,7 +1019,10 @@ class SPD3303X:
         ocp = {c: self.ocp(c) for c in (1, 2)}
         for c in (1, 2):
             need = self._ocp_need(c, st.tracking)
-            if need is not None and ocp[c] > need + 1e-9:
+            if need is not None and ocp[c] < 0.001:  # BENCH X7
+                problems.append(f"CH{c} over-current protection reads {ocp[c]:g} A, which does not count as "
+                                f"armed (this project requires 0.001 A to {need:g} A)")
+            elif need is not None and ocp[c] > need + 1e-9:
                 problems.append(f"CH{c} over-current protection is {ocp[c]:g} A, above the "
                                 f"{need:g} A this project requires")
         return problems
@@ -1126,17 +1224,20 @@ class SPD3303X:
             steps.append({"step": n, "volts": v, "amps": a, "seconds": secs})
         return steps
 
-    def _check_timer_steps(self, ch: int, steps: list[dict] | None = None) -> None:
-        """Every step must be within the limits. Steps of 0 s are checked too:
-        whether the supply skips them is not known."""
+    def _check_timer_steps(self, ch: int, steps: list[dict] | None = None,
+                           tracking: str = "independent") -> None:
+        """Every step must be within the limits of `tracking` mode. Steps of 0 s
+        are checked too: whether the supply skips them is not known."""
+        v_lim, a_lim = self._setpoint_limits(ch, tracking)
         over = _Violations()
         for s in steps if steps is not None else self.timer_steps(ch):
             over.check(lambda s=s: _check_value(f"CH{ch} timer step {s['step']} voltage", s["volts"],
-                                                HW_MAX_VOLTS, self.limits.volts(ch), "V",
-                                                lambda x: {f"ch{ch}_volts": x}))
+                                                HW_MAX_VOLTS, v_lim, "V",
+                                                lambda x: _setpoint_raises(ch, "volts", x, tracking),
+                                                series=tracking == "series"))
             over.check(lambda s=s: _check_value(f"CH{ch} timer step {s['step']} current", s["amps"],
-                                                HW_MAX_AMPS, self.limits.amps(ch), "A",
-                                                lambda x: {f"ch{ch}_amps": x}))
+                                                HW_MAX_AMPS, a_lim, "A",
+                                                lambda x: _setpoint_raises(ch, "amps", x, tracking)))
         over.done()
 
     def _pop_errors(self) -> list[str]:
@@ -1168,13 +1269,16 @@ class SPD3303X:
         a = over.check(lambda: _check_value(f"CH{ch} timer step {step} current", amps, HW_MAX_AMPS,
                                             self.limits.amps(ch), "A", lambda x: {f"ch{ch}_amps": x}))
         over.done()
+        earlier = self._pop_errors()  # so that `errors` holds only this step's
         self.write(f"TIME:SET CH{ch},{step},{v:.3f},{a:.3f},{seconds}")
         other = [e for e in self._pop_errors() if e != _SPURIOUS_TIMER_ERROR]
         stored = self.timer_steps(ch)[step - 1]
         if abs(stored["volts"] - v) > 0.0015 or abs(stored["amps"] - a) > 0.0015 or stored["seconds"] != seconds:
             raise SupplyError(f"CH{ch} timer step {step} reads back {stored} after setting "
-                              f"{v:.3f} V, {a:.3f} A, {seconds} s" + (f" (errors: {other})" if other else ""))
-        return {**stored, **({"errors": other} if other else {})}
+                              f"{v:.3f} V, {a:.3f} A, {seconds} s" + (f" (errors: {other})" if other else "")
+                              + (f" (earlier errors: {earlier})" if earlier else ""))
+        return {**stored, **({"errors": other} if other else {}),
+                **({"earlier_errors": earlier} if earlier else {})}
 
     def timer(self, ch: int, on: bool) -> dict:
         """Start or stop a channel's timer program. Starting it switches the
@@ -1282,26 +1386,43 @@ class SPD3303X:
                 except (ipaddress.AddressValueError, AttributeError) as e:
                     raise SupplyError(f"{key} {value!r} is not an IPv4 address") from e
         if "mask" in values:
-            try:
-                ipaddress.IPv4Network(f"0.0.0.0/{values['mask']}")
-            except ValueError as e:
-                raise SupplyError(f"mask {values['mask']} is not a valid netmask") from e
+            # ones from the top, then zeros: the inverse is then 2**n - 1
+            host_bits = int(ipaddress.IPv4Address(values["mask"])) ^ 0xFFFFFFFF
+            if host_bits & (host_bits + 1):
+                raise SupplyError(f"mask {values['mask']} is not a valid netmask")
+        if values.get("ip") in ("0.0.0.0", "255.255.255.255"):
+            raise SupplyError(f"ip {values['ip']} is not an address the supply can use")
         if values and (dhcp is True or (dhcp is None and self.lan().get("dhcp"))):
             raise SupplyError("a static ip/mask/gateway needs DHCP off: pass dhcp=False with it")
-        if dhcp is False:
-            self.write("DHCP OFF")
-        for key, cmd in (("ip", "IP"), ("mask", "MASK"), ("gateway", "GATE")):
-            if key in values:
-                self.write(f"{cmd} {values[key]}")
+        commands = ["DHCP OFF"] if dhcp is False else []
+        commands += [f"{cmd} {values[key]}" for key, cmd in (("ip", "IP"), ("mask", "MASK"), ("gateway", "GATE"))
+                     if key in values]
         if dhcp is True:
-            self.write("DHCP ON")
+            commands.append("DHCP ON")
+        done: list[str] = []
+
+        def applied() -> str:
+            return "already applied: " + (", ".join(done) or "nothing confirmed")
+
+        for cmd in commands:
+            try:
+                self.write(cmd)
+            except Exception as e:
+                raise SupplyError(f"changing the LAN settings failed at {cmd!r} ({e}), which may itself "
+                                  f"have been applied; {applied()}") from e
+            done.append(cmd)
         time.sleep(0.5)
-        now = self.lan()
+        try:
+            now = self.lan()
+        except Exception as e:
+            raise SupplyError(f"the LAN settings could not be read back ({e}); {applied()}") from e
         wrong = [k for k, v in values.items() if now.get(k) != v]
         if dhcp is not None and now.get("dhcp") != dhcp:
             wrong.append("dhcp")
         if wrong:
-            raise SupplyError(f"LAN settings read back {now} (not as set: {', '.join(wrong)})")
+            keys = {"DHCP": "dhcp", "IP": "ip", "MASK": "mask", "GATE": "gateway"}
+            done = [c for c in done if keys[c.split()[0]] not in wrong]  # what did not stick was not applied
+            raise SupplyError(f"LAN settings read back {now} (not as set: {', '.join(wrong)}); {applied()}")
         return now
 
     def lan(self) -> dict:
@@ -1311,6 +1432,8 @@ class SPD3303X:
                 info[key] = self.query(cmd)
             except NoReply:
                 info[key] = None
+        if all(v is None for v in info.values()):
+            raise NoReply("no reply from the supply to any LAN query")
         if info.get("dhcp"):
             info["dhcp"] = info["dhcp"].split(":")[-1].strip().upper() == "ON"
         if info.get("ip") == "0.0.0.0":

@@ -125,13 +125,13 @@ def test_without_check_the_commands_are_unchanged(clock):
     st, sp = ["SYST:STAT?"], ["CH1:VOLT?", "CH1:CURR?"]
 
     def step(v):
-        return [*st, f"CH1:VOLT {v}", "*OPC?", "CH1:VOLT?", *sp, *st,
+        return [*st, *sp, f"CH1:VOLT {v}", "*OPC?", "CH1:VOLT?", *st,
                 "MEAS:VOLT? CH1", "MEAS:CURR? CH1", "MEAS:POWE? CH1"]
 
     assert fake.sent == [
         *st, "INST?", "INST CH1", "*OPC?",
         # setpoints to 0 V with the limit
-        *st, *sp, "CH1:VOLT 0.000", "*OPC?", "CH1:VOLT?", "CH1:CURR 0.020", "*OPC?", "CH1:CURR?", *sp,
+        *st, *sp, "CH1:VOLT 0.000", "*OPC?", "CH1:VOLT?", "CH1:CURR 0.020", "*OPC?", "CH1:CURR?",
         # switch on, checked before and after
         *st, *sp, *sp, "OUTP CH1,ON", "*OPC?", *st, *sp, *sp, *sp, "CH1:OCP?",
         *step("1.000"), *step("2.000"), *sp,
