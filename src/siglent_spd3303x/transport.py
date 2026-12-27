@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import random
 import socket
 import struct
 import sys
@@ -148,7 +149,10 @@ class UsbTransport(Transport):
         import usb.util
 
         self._usb, self._util = usb.core, usb.util
-        devs = list_usb()
+        try:
+            devs = list_usb()
+        except Exception as e:  # a missing libusb backend, a USB error while listing
+            raise TransportError(f"cannot list USB devices: {e}") from e
         if serial:
             unreadable = any(not d.serial for d in devs)
             devs = [d for d in devs if d.serial == serial]
@@ -166,9 +170,18 @@ class UsbTransport(Transport):
         self.timeout_ms = int(timeout * 1000)
         self._lock = _FileLock(lock_timeout)
         self._lock.acquire()
+
+        def is_ours(d) -> bool:
+            try:
+                return _clean(d.serial_number) == self.serial
+            except (ValueError, NotImplementedError, usb.core.USBError):
+                if not self.serial:
+                    raise  # the only supply listed: report why it cannot be read
+                return False  # another supply whose serial number cannot be read
+
         try:
             self._dev = usb.core.find(idVendor=SIGLENT_VID, idProduct=SPD3000_PID, backend=_backend(),
-                                      custom_match=lambda d: _clean(d.serial_number) == self.serial)
+                                      custom_match=is_ours)
             if self._dev is None:
                 raise TransportError("the supply disappeared from USB")
             try:
@@ -189,7 +202,10 @@ class UsbTransport(Transport):
             if isinstance(e, TransportError):
                 raise
             raise TransportError(f"cannot open the supply on USB: {e}") from e
-        self._tag = 0
+        # A random start, so that a late reply to an earlier connection's request
+        # does not carry the tag of this one's.
+        # BENCH X3: if a late reply survives a re-open on hardware, also drain bulk-IN here.
+        self._tag = random.randrange(255)
         self._ep_out, self._ep_in = 0x01, 0x81
 
     def _next_tag(self) -> int:
@@ -238,7 +254,10 @@ class UsbTransport(Transport):
                 if len(raw) < _HEADER:
                     raise TransportError(f"short USBTMC reply ({len(raw)} bytes)")
                 msg_id, btag, _inv, size, attr = struct.unpack("<BBBxIBxxx", raw[:_HEADER])
-            chunks.append(raw[_HEADER:_HEADER + size])
+            payload = raw[_HEADER:_HEADER + size]
+            if len(payload) < size:
+                raise TransportError(f"truncated USBTMC reply ({len(payload)} of {size} bytes)")
+            chunks.append(payload)
             if attr & 0x01:  # EOM
                 break
         return b"".join(chunks).decode("ascii", errors="replace").strip()
@@ -282,15 +301,29 @@ class TcpTransport(Transport):
                 time.sleep(1.0)
             sock = None
             try:
-                sock = socket.create_connection(self._addr, timeout=min(timeout, self.timeout))
+                limit = min(timeout, self.timeout)
+                sock = socket.create_connection(self._addr, timeout=limit)
                 sock.sendall(b"*OPC?\n")
-                reply = b""
-                while not reply.strip().endswith(b"1"):
+                # Only a line that is exactly "1" answers the check: any other is
+                # a late reply to an earlier query, and is dropped. So is all
+                # that was received with the "1".
+                # BENCH X2: whether the supply ever delivers an old reply on a new connection has not been checked.
+                deadline = time.monotonic() + limit
+                partial, accepted = b"", False
+                while not accepted:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise TimeoutError("timed out")
+                    sock.settimeout(left)
                     chunk = sock.recv(64)
                     if not chunk:
                         raise ConnectionResetError("closed by the supply")
-                    reply += chunk
+                    *lines, partial = (partial + chunk).split(b"\n")
+                    accepted = any(line.strip() == b"1" for line in lines)
+                sock.settimeout(limit)
                 return sock
+            except UnicodeError as e:  # an over-long or malformed host name
+                raise TransportError(f"bad host name {self._addr[0]!r}: {e}") from e
             except OSError as e:  # includes timeouts and resets
                 problem = e
                 if sock is not None:

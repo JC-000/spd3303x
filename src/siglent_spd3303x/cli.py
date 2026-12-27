@@ -4,9 +4,13 @@ does one thing and releases it, so it can run alongside the MCP server."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import math
 import os
+import signal
 import sys
+import threading
 import time
 
 from .firmware import FirmwareCheckError, compare, fetch_page
@@ -19,6 +23,52 @@ def _positive_int(s: str) -> int:
     if n < 1:
         raise argparse.ArgumentTypeError("must be at least 1")
     return n
+
+
+def _interval(s: str) -> float:
+    try:
+        x = float(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a number of seconds") from None
+    if not (math.isfinite(x) and x >= 0):
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    if x > 1_000_000:  # time.sleep overflows on huge values
+        raise argparse.ArgumentTypeError("must be at most 1000000")
+    return x
+
+
+# Readings `measure` takes before it lets go of the supply for a moment.
+_MEASURE_BATCH = 100
+# Longer than the 0.05 s at which a program waiting for the lock tries it again.
+_MEASURE_PAUSE_S = 0.2
+
+
+@contextlib.contextmanager
+def _interruptible():
+    """While a command that switches power runs: Ctrl-C, SIGTERM and a closed
+    terminal (SIGHUP) all raise KeyboardInterrupt, on which the driver switches
+    off. Only the first counts: further ones are ignored, so that they cannot
+    stop OFF from being sent. Signal handlers can only be set in the main
+    thread."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+    def stop(signum, frame):
+        for s in signals:
+            signal.signal(s, signal.SIG_IGN)
+        raise KeyboardInterrupt
+
+    previous = {}
+    try:
+        for s in signals:
+            previous[s] = signal.signal(s, stop)
+        yield
+    finally:
+        for s, handler in previous.items():
+            # None: a handler that was not installed from Python
+            signal.signal(s, signal.SIG_DFL if handler is None else handler)
 
 
 def _is_query(line: str) -> bool:
@@ -82,11 +132,12 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("measure", help="read voltage, current and power")
     p.add_argument("channel", type=int, choices=(1, 2))
     p.add_argument("-n", "--count", type=_positive_int, default=1)
-    p.add_argument("-i", "--interval", type=float, default=0.0, help="seconds between readings")
+    p.add_argument("-i", "--interval", type=_interval, default=0.0, help="seconds between readings")
     p = sub.add_parser("track", help="independent, series or parallel mode (outputs must be off)")
     p.add_argument("mode", choices=("independent", "series", "parallel"))
     for name in ("save", "recall"):
-        p = sub.add_parser(name, help=f"{name} setpoints {'to' if name == 'save' else 'from'} memory 1-5")
+        p = sub.add_parser(name, help=f"{name} setpoints, OCP, timer steps and tracking mode "
+                                      f"{'to' if name == 'save' else 'from'} memory 1-5")
         p.add_argument("slot", type=int, choices=range(1, 6))
     p = sub.add_parser("ocp", help="read or set over-current protection (3.5 A = off)")
     p.add_argument("channel", type=int, choices=(1, 2))
@@ -123,9 +174,13 @@ def main(argv: list[str] | None = None) -> int:
     if refusal:
         print(f"error: {refusal}", file=sys.stderr)
         return 1
+    powering = args.cmd in ("ramp", "on") or (args.cmd == "timer" and args.timer_cmd == "on")
     try:
         if args.cmd == "devices":
-            devs = list_usb()
+            try:
+                devs = list_usb()
+            except Exception as e:  # a missing libusb backend, a USB error while listing
+                raise TransportError(f"cannot list USB devices: {e}") from e
             if not devs:
                 print("no Siglent SPD3000-series supply on USB")
             for d in devs:
@@ -138,20 +193,29 @@ def main(argv: list[str] | None = None) -> int:
             field = " ".join(x for x in (ident["firmware"], ident["hardware"]) if x)
             _print(compare(ident["model"], field, fetch_page()))
             return 0
-        if args.cmd == "measure" and args.interval and args.count > 1:
-            # release the supply between spaced readings, so a long series does
-            # not lock out other programs (such as the MCP server's all-off)
+        if args.cmd == "measure" and (args.count > _MEASURE_BATCH or args.interval and args.count > 1):
+            # release the supply between spaced readings, and between batches of
+            # unspaced ones, so a long series does not lock out other programs
+            # (such as the MCP server's all-off)
+            batch = 1 if args.interval else _MEASURE_BATCH
             readings = []
-            for i in range(args.count):
-                if i:
-                    time.sleep(args.interval)
-                with connect(args.host, args.serial) as psu:
-                    readings.append(psu.measure(args.channel))
+            for start in range(0, args.count, batch):
+                if start:
+                    time.sleep(args.interval or _MEASURE_PAUSE_S)
+                try:
+                    with connect(args.host, args.serial) as psu:
+                        readings.extend(psu.measure(args.channel) for _ in range(min(batch, args.count - start)))
+                except (SupplyError, TransportError):
+                    if readings:  # show what was read before the error
+                        _print(summarize(readings))
+                    raise
             _print(summarize(readings))
             return 0
         # Switching off never depends on the limit settings.
-        limits = Limits() if args.cmd == "alloff" else None
-        with connect(args.host, args.serial, limits, lock_timeout=90.0 if args.cmd == "alloff" else 10.0) as psu:
+        switching_off = args.cmd in ("off", "alloff") or (args.cmd == "timer" and args.timer_cmd == "off")
+        limits = Limits() if switching_off else None
+        with (_interruptible() if powering else contextlib.nullcontext()), \
+                connect(args.host, args.serial, limits, lock_timeout=90.0 if args.cmd == "alloff" else 10.0) as psu:
             if args.cmd == "idn":
                 _print(psu.idn())
             elif args.cmd == "status":
@@ -238,7 +302,27 @@ def main(argv: list[str] | None = None) -> int:
     except (SupplyError, TransportError, FirmwareCheckError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        if not powering:
+            raise
+        with contextlib.suppress(OSError):  # the terminal may be gone
+            # The driver does not say whether OFF was sent or got through: claim nothing.
+            print('interrupted: the output may still be ON; check with "spd3303x status" or the front '
+                  f'panel, and switch off with "spd3303x off {args.channel}"', file=sys.stderr)
+        return 130
     return 0
+
+
+def mcp_main() -> int | None:
+    """The spd3303x-mcp script: the MCP server, or one line saying why it cannot
+    start (its SDK is an optional dependency)."""
+    try:
+        from .mcp_server import main as serve
+    except ImportError as e:
+        print(f"error: cannot import {e.name or e}: the MCP server needs the package's `mcp` extra "
+              f"(see the install section of the README) ({e})", file=sys.stderr)
+        return 1
+    return serve()
 
 
 if __name__ == "__main__":

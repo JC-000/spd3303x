@@ -8,7 +8,9 @@ changes the page, parsing fails with FirmwareCheckError rather than guessing.
 
 from __future__ import annotations
 
+import http.client
 import re
+import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
@@ -17,10 +19,13 @@ FIRMWARE_PAGE = "https://siglentna.com/service-and-support/firmware-software/dc-
 RELEASE_NOTES = "https://siglentna.com/download/5358/"
 # A generic client name: the request carries nothing about the user or the supply.
 USER_AGENT = "siglent-spd3303x-firmware-check"
+MAX_PAGE_BYTES = 2 * 1024 * 1024
 
 _VERSION = re.compile(r"^(\d+(?:\.\d+)+)(?:R(\d+))?$")
 # "<strong>SPD3303X Firmware_V1.01.01.03.12R1 (Release Date 11.20.25 )</strong> <a ... href="...">"
-_ENTRY = re.compile(r"<strong>\s*([^<]*?)\s*</strong>\s*<a\b[^>]*?href=\"([^\"]+)\"", re.S)
+# The label is taken whole and stripped in Python: matching the whitespace around
+# it here backtracks badly on a long run of spaces, with every thread stopped.
+_ENTRY = re.compile(r"<strong>([^<]*)</strong>\s*<a\b[^>]*?href=\"([^\"]+)\"", re.S)
 _DATE = re.compile(r"Release Date\s*(\d{1,2})\.(\d{1,2})\.(\d{2})\b")
 
 
@@ -57,7 +62,7 @@ def parse_listing(html: str, model: str) -> list[Release]:
     head = re.compile(rf"^{re.escape(model)}\s+Firmware[\s_:-]*V?(\d+(?:\.\d+)+(?:R\d+)?)", re.I)
     found: dict[str, Release] = {}
     for label, href in _ENTRY.findall(html):
-        label = re.sub(r"\s+", " ", label)
+        label = re.sub(r"\s+", " ", label).strip()
         m = head.match(label)
         if not m:
             continue
@@ -69,18 +74,36 @@ def parse_listing(html: str, model: str) -> list[Release]:
 
 
 def fetch_page(timeout: float = 20.0) -> str:
+    """The download page, at most MAX_PAGE_BYTES of it. `timeout` is for the
+    whole download (checked between reads) as well as for each read."""
+    deadline = time.monotonic() + timeout
     req = urllib.request.Request(FIRMWARE_PAGE, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read().decode("utf-8", "replace")
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
+            page = bytearray()
+            # read1 returns what has arrived, so a slow page cannot hold one read
+            while chunk := r.read1(65536):
+                page += chunk
+                if len(page) > MAX_PAGE_BYTES:
+                    raise FirmwareCheckError(f"{FIRMWARE_PAGE} is larger than {MAX_PAGE_BYTES} bytes")
+                if time.monotonic() > deadline:
+                    raise FirmwareCheckError(f"could not read {FIRMWARE_PAGE}: not done after {timeout:g} s")
+            if time.monotonic() > deadline:  # the last read can be slow too (chunk trailers)
+                raise FirmwareCheckError(f"could not read {FIRMWARE_PAGE}: not done after {timeout:g} s")
+            if r.length:  # read1 does not report a body that ends early
+                raise FirmwareCheckError(f"could not read {FIRMWARE_PAGE}: the page was cut short")
+            return page.decode("utf-8", "replace")
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
         raise FirmwareCheckError(f"could not read {FIRMWARE_PAGE}: {e}") from e
 
 
 def compare(model: str, firmware_field: str, html: str) -> dict:
     """Compare the firmware field from *IDN? with the releases listed in html."""
     installed, hardware = split_firmware(firmware_field)
-    releases = parse_listing(html, model)
+    try:
+        releases = parse_listing(html, model)
+    except ValueError:  # a version number too long for int()
+        raise FirmwareCheckError(f"cannot read a firmware version on {FIRMWARE_PAGE}") from None
     if not releases:
         raise FirmwareCheckError(
             f"no {model} firmware found on {FIRMWARE_PAGE}; Siglent may have changed the page")
