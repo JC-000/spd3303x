@@ -17,8 +17,9 @@ to script the supply, or to let Claude read and drive it.
   cover series and parallel mode, where CH2 follows CH1. Through the MCP
   server, anything above a project's cap prompts *you* for approval (MCP
   elicitation, which Claude cannot answer). An approval lasts until the
-  outputs are off. Under Claude Code the CLI refuses commands that could go
-  around the cap. See [docs/safety.md](docs/safety.md), including what this
+  outputs have been on and are all off again, or `spd_all_off`, among other
+  things (for CH3 it covers one switch-on). Under Claude Code the CLI refuses
+  commands that could go around the cap. See [docs/safety.md](docs/safety.md), including what this
   cannot enforce.
 - **Firmware quirks handled**, all found on real hardware:
   - Unknown queries get no reply at all.
@@ -27,11 +28,12 @@ to script the supply, or to let Claude read and drive it.
   - CH3 cannot be read back.
 
   The details are in [docs/protocol-notes.md](docs/protocol-notes.md).
-- **Everything the supply does remotely**, including undocumented over-current
-  protection (a cutoff in the supply itself, which works even if the computer
-  fails) and timer programs, whose steps are checked against the cap like any
-  setpoint. A project can require over-current protection before any
-  switch-on.
+- **Everything the supply does remotely**, including over-current protection (a
+  cutoff in the supply itself, which works even if the computer fails; the
+  function is in Siglent's Quick Start, only its remote command is
+  undocumented) and timer programs, whose steps are checked against the cap like
+  any setpoint. A project can require over-current protection before CH1 or CH2
+  is switched on. CH3 is not covered; lock it with `SPD3303X_CH3_ENABLED=0`.
 - **Soft start** for old or unknown equipment: the voltage rises in steps
   while the current is watched, and the output switches off if it runs away.
 - **One lock** across USB and LAN, so the CLI and the MCP server can share the
@@ -50,7 +52,8 @@ Not affiliated with or endorsed by Siglent.
 ## Requirements
 
 - A Siglent SPD3303X. Tested with firmware 1.01.01.03.12R2 V6.3. The
-  SPD3303X-E and SPD3303C use the same command set but have not been tried.
+  SPD3303X-E is covered by the same programming guide but is untested here, and
+  its setting resolution may differ.
 - Python 3.11+ and [uv](https://docs.astral.sh/uv/) (or pip).
 - macOS, where it is tested. Linux should work but has not been tried; see
   below. Windows is not supported (the lock uses `fcntl`); WSL has not been tried.
@@ -74,7 +77,9 @@ uv sync --all-extras        # or: pip install -e '.[mcp]'
 uv run spd3303x status
 ```
 
-The `mcp` extra is only needed for the MCP server.
+The `mcp` extra is only needed for the MCP server. Without it, `spd3303x-mcp`
+prints one line naming the module it could not import, says that it needs the
+extra, and exits with status 1.
 
 ### Updating
 
@@ -137,8 +142,15 @@ spd3303x raw 'MEAS:VOLT? CH1'      # one SCPI line, unchecked (diagnostics only)
 
 Limits come from the environment, for example
 `SPD3303X_MAX_VOLTS=12 SPD3303X_MAX_AMPS=1 spd3303x set 1 -v 15` is refused, and
-with `SPD3303X_MAX_OCP=1.5` outputs only switch on with over-current protection
-armed at or below 1.5 A.
+with `SPD3303X_MAX_OCP=1.5` CH1 and CH2 only switch on with over-current
+protection armed at or below 1.5 A (CH3 is not covered). With no `SPD3303X_*`
+limit set, the limits are the hardware maximums (32 V / 3.2 A) and nothing asks.
+
+`measure -i` takes 0 to 1000000 seconds. Without an interval, `measure` releases
+the supply after every 100 readings, so another program can get in. With an
+interval, or more than 100 readings, if the supply cannot be reopened or a
+reading fails part-way, the summary of any readings already taken is printed
+before the error.
 
 ## MCP server
 
@@ -151,7 +163,10 @@ claude mcp add spd3303x -s local -e SPD3303X_MAX_VOLTS=14.4 -e SPD3303X_MAX_AMPS
   -- "$(command -v spd3303x-mcp)"
 ```
 
-From a clone, the server is `/path/to/spd3303x/.venv/bin/spd3303x-mcp`.
+From a clone, the server is `/path/to/spd3303x/.venv/bin/spd3303x-mcp`. With no
+`SPD3303X_*` limit set, the limits are the hardware maximums (32 V / 3.2 A) and
+nothing asks. A project-local entry replaces the user-level one entirely, so it
+must repeat the serial or host and every other setting.
 
 Nineteen tools cover status, measurement, setpoints, outputs, soft start, tracking mode,
 over-current protection, timer programs, memories, the front-panel display,
@@ -163,14 +178,36 @@ Desktop setup and an example session.
 ## Using it from Python
 
 ```python
+import time
+
 from siglent_spd3303x import connect
 
 with connect() as psu:                     # same precedence and limits as the CLI
     psu.set_channel(1, volts=5.0, amps=0.2)
-    psu.output(1, True)                    # confirmed, or switched off again
-    print(psu.measure(1))
-    psu.all_off()
+    try:
+        psu.output(1, True)                # confirmed, or switched off again
+        time.sleep(1)                      # early readings can lag
+        print(psu.measure(1))
+    finally:
+        psu.all_off()
 ```
+
+`with connect()` only closes the connection: it does not switch anything off.
+
+## Troubleshooting
+
+- **"the supply is in use by another process (lock ...)"**: something else holds
+  the lock file (`$SPD3303X_LOCK_FILE`, default `/tmp/spd3303x.lock`): another
+  `spd3303x` command (a soft start holds it for the whole ramp), an MCP server
+  in the middle of a tool call, or a Python program with the supply open. Let it
+  finish, or stop it, and try again. The MCP server says "the supply is busy
+  with another tool call" when the other call is its own.
+- **A USB permission error on Linux** (or a supply whose serial number cannot be
+  read): check the udev rule under [Linux](#linux).
+- **`spd3303x lan` shows `0.0.0.0`**: with DHCP on, there is no Ethernet link or
+  no lease. The LAN port only links at 10 Mb/s; see [docs/lan.md](docs/lan.md).
+- **`spd3303x-mcp` says it cannot import a module and needs the `mcp` extra**:
+  install with the extra, as under [Install](#install).
 
 ## Documentation
 

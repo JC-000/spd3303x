@@ -4,6 +4,11 @@ The SPD3303X's Ethernet port takes raw SCPI on TCP port 5025. Point the CLI
 or the MCP server at it with `SPD3303X_HOST=<address>` (or `--host`). USB keeps
 working alongside it, and both share one lock.
 
+**The port has no password that this driver knows of.** The driver sends plain
+SCPI with no credentials, so anyone who can reach TCP 5025 can presumably switch
+outputs (inferred, not tried), outside this software's caps and lock. Put the
+supply on a trusted network only.
+
 ## The port only does 10 Mb/s
 
 The supply links only at **10 Mb/s** (10baseT, full duplex). Many current
@@ -24,7 +29,10 @@ lease.
 Change the LAN settings over USB with `spd3303x lan` (or the MCP tool
 `spd_lan_config`). They take effect at once, with no restart, and are read back
 to confirm. Changing them over LAN is refused, since it would cut the
-connection making the change.
+connection making the change. A netmask must be ones followed by zeros, and an
+address of 0.0.0.0 or 255.255.255.255 is refused (a gateway of 0.0.0.0 means
+none). A change that fails part-way, or reads back wrong, lists the commands
+already applied.
 
 On a network with DHCP:
 
