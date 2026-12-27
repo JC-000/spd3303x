@@ -17,8 +17,9 @@ to script the supply, or to let Claude read and drive it.
   cover series and parallel mode, where CH2 follows CH1. Through the MCP
   server, anything above a project's cap prompts *you* for approval (MCP
   elicitation, which Claude cannot answer). An approval lasts until the
-  outputs are off (for CH3 it covers one switch-on). Under Claude Code the CLI refuses commands that could go
-  around the cap. See [docs/safety.md](docs/safety.md), including what this
+  outputs have been on and are all off again, or `spd_all_off`, among other
+  things (for CH3 it covers one switch-on). Under Claude Code the CLI refuses
+  commands that could go around the cap. See [docs/safety.md](docs/safety.md), including what this
   cannot enforce.
 - **Firmware quirks handled**, all found on real hardware:
   - Unknown queries get no reply at all.
@@ -146,9 +147,10 @@ protection armed at or below 1.5 A (CH3 is not covered). With no `SPD3303X_*`
 limit set, the limits are the hardware maximums (32 V / 3.2 A) and nothing asks.
 
 `measure -i` takes 0 to 1000000 seconds. Without an interval, `measure` releases
-the supply after every 100 readings, so another program can get in. If the
-supply cannot be reopened, or a reading fails part-way, the summary of the
-readings taken is printed before the error.
+the supply after every 100 readings, so another program can get in. With an
+interval, or more than 100 readings, if the supply cannot be reopened or a
+reading fails part-way, the summary of any readings already taken is printed
+before the error.
 
 ## MCP server
 

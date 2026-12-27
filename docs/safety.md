@@ -118,7 +118,7 @@ even when it then fails; `spd_status` shows them.
   has to be made again.
 - **How long it lasts:** the approval holds while you work on the powered load.
   It ends:
-  - once CH1 and CH2 have been on and are all off again. A call that switched
+  - once CH1 or CH2 has been on and both are off again. A call that switched
     something on counts, even if the output was off again by the time it
     returned, for example after an OCP trip or a short timer program;
   - at `spd_all_off`;
@@ -216,9 +216,9 @@ setting cannot stop you switching off with these.
     not be confirmed: it may have been carried out anyway. Where the output
     reads off with its CC flag set, the error says that over-current protection
     cut it. In series mode, with either channel's setting able to trip, naming
-    the trip is a best effort: whether the supply leaves the CC flag set after
-    such a trip is not verified on hardware, and without it the error only says
-    that the output reads off.
+    the trip is a best effort: the status recorded after series trips had both CC
+    flags clear ([protocol-notes.md](protocol-notes.md#over-current-protection-undocumented-command)),
+    so expect the error only to say that the output reads off.
   - Ctrl-C at any point after the ON command has been sent, until the call
     returns, sends OFF to CH1 or CH2 and reads it back.
   - CH3 has no status bit. If its switch-on cannot be confirmed, or is
@@ -263,8 +263,9 @@ setting cannot stop you switching off with these.
   - A stop or an error during the ramp switches the output off and reads it
     back (both outputs in series or parallel). If it cannot be read back as
     off, the call is an error that says so: it could not be read, or it still
-    reads on. Ctrl-C and a cancelled call send OFF without waiting for
-    confirmation.
+    reads on. During the steps, Ctrl-C and a cancelled call send OFF without
+    waiting for confirmation (Ctrl-C during the switch-on inside the ramp reads
+    it back, as under **Switching on**).
   - An error that leaves a soft start means the ramp did not complete. If it
     completes and only reading the setpoints back fails, the result is a
     success with a warning that the output is ON at the target. A completed
@@ -272,8 +273,8 @@ setting cannot stop you switching off with these.
     a result notes an `abort_amps` above the current limit (twice the limit in
     parallel mode) that could not have stopped the ramp. `steps` is 2 to 200.
   - It is refused while "Over current protect!" is on the screen, when every
-    command takes ~2 s. It stops, and switches off, if it falls more than 10 s
-    behind its planned time.
+    command takes ~2 s. It stops, and switches off, if it is still running
+    10 s after its planned end (the last step is not stopped for lateness).
   - **Through MCP** a running soft start stops, and its output is switched off,
     when the call is cancelled, the client disconnects, the server gets SIGTERM
     or SIGINT, `spd_all_off` is called, or `spd_output` or `spd_timer` with `on`
@@ -317,9 +318,13 @@ setting cannot stop you switching off with these.
   - If the supply cannot be reached over the LAN, nothing is repeated or read
     back: the call fails and says that the supply could not be reached and that
     OFF was not delivered (or, after an earlier attempt that may have left the
-    computer, was not acknowledged). The lock is held for about 31 s at most
-    over a dead LAN (55 s if the supply accepts connections but does not
-    answer; about 200 s only if the link keeps failing and recovering).
+    computer, was not acknowledged). The driver (and so the CLI) holds the lock
+    for about 31 s at most over a dead LAN (55 s if the supply accepts
+    connections but does not answer; about 200 s only if the link keeps failing
+    and recovering). Through MCP with an approval in force, the server also
+    reads the status before and after: two more connection attempts, about 15 s
+    each with the cable out (27 s if the supply accepts connections but does not
+    answer), and the first of them comes before OFF is tried.
   - Ctrl-C while the status is first read still sends OFF.
   - A status that names no known tracking mode is never taken as "off".
 - **All off** (`all_off`, `spd_all_off`, `spd3303x alloff`):
@@ -334,9 +339,12 @@ setting cannot stop you switching off with these.
     status is read again.
   - It gives up only while the supply is unreachable: once two commands in a
     row have found it so and 20 s have passed, no further command is started.
-    With the default timeouts that is after about 30 s with the cable out
-    (under 55 s if the supply accepts connections but does not answer; longer
-    if replies are lost before that). It then frees the lock and names what was
+    With the default timeouts the driver (and so the CLI) does that after about
+    30 s with the cable out (under 55 s if the supply accepts connections but
+    does not answer; longer if replies are lost before that). Through MCP with
+    an approval in force, the server first reads the status: one more
+    connection attempt, about 15 s (27 s), before the first OFF is tried. It
+    then frees the lock and names what was
     not sent and every output and timer whose OFF was never acknowledged:
     switch off over another connection (USB) or at the front panel. A link that
     returns after it has given up gets nothing more: run it again.
@@ -377,8 +385,8 @@ including its inrush. The setting is read back after it is sent.
 **A project can require it.** With `SPD3303X_CH1_MAX_OCP=1.5` (or
 `SPD3303X_MAX_OCP` for both channels), CH1 only switches on, or starts a timer
 program or a soft start, with OCP armed at or below 1.5 A. Above that it is a
-cap like any other: the MCP server asks you, and an approval lasts until the
-outputs are all off. Raising OCP above the required level is refused while the
+cap like any other: the MCP server asks you, and the approval ends as
+[any other does](#caps-per-project-and-approving-more). Raising OCP above the required level is refused while the
 output is on (the MCP server asks you), and allowed with it off, so it can be
 put back as found. The setting survives a power cycle and so outlives the
 session that set it, which is why it is checked at every switch-on. The
@@ -431,9 +439,15 @@ wait up to 90 s rather than give up, and run on their own worker threads; the
 server does not limit the number of threads for the other calls, so that many
 slow or waiting calls cannot keep a stop from being read and started.
 `spd_measure` with a reading interval releases the supply between readings.
+A call then waits for the lock file with the same limit again, so with another
+process also holding the supply it can take up to about 40 s (180 s for a
+switch-off) before it fails. If a switch-off, `spd_all_off` included, fails
+because the supply is busy or in use by another process, call it again.
 
-A switch-off stops a soft start running in the same server, within about a
-second, and then does its own switching off; the ramp's reply is an error.
+`spd_all_off`, or a switch-off of the ramp's channel (either of CH1 and CH2 in
+series or parallel mode), stops a soft start running in the same server, within
+about a second, and then does its own switching off; the ramp's reply is an
+error.
 A ramp in another process (the CLI, another server) is not stopped this way:
 a CLI ramp needs Ctrl-C.
 

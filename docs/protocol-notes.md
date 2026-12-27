@@ -151,7 +151,7 @@ still (11.7 V after 3.5 s at a 20 mA limit). So:
   Earlier parallel-mode readings of "2 mA per volt" were this plus the
   internal current above.
 
-## Over-current protection (undocumented)
+## Over-current protection (undocumented command)
 
 - `CHn:OCP <amps>` sets it and `CHn:OCP?` reads it, for CH1 and CH2. The default
   is 3.5 A, above the 3.2 A maximum, so it never trips. The front panel shows
