@@ -415,7 +415,7 @@ class SPD3303X:
         state = read_back()
         if state == "on":
             acked = send() or acked
-            state = read_back()
+            state = "off" if read_back() == "off" else "on"  # a failed read does not undo "on"
         if state == "off":
             return state, f"CH{ch} has been switched off (confirmed)"
         if state == "on":
@@ -954,14 +954,14 @@ class SPD3303X:
             raise SupplyError("the supply shows 'Over current protect!' (every command takes ~2 s until "
                               "it is cleared, too slow for a soft start): ask the user to press one "
                               "front-panel arrow key first")
-        if check:
+        if check is not None:
             try:
                 check()
             except Exception as e:
                 raise SupplyError(f"soft start not started: {e}; nothing was sent") from e
 
         def stop_check() -> None:
-            if check:
+            if check is not None:
                 try:
                     check()
                 except Exception as e:

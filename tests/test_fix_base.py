@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from siglent_spd3303x.supply import RAMP_CHECK_S, Limits, SupplyError
+from siglent_spd3303x.supply import RAMP_CHECK_S, LimitError, Limits, SupplyError
 from siglent_spd3303x.transport import TcpTransport, TransportError, Unreachable
 
 from test_ramp import LoadFake, clock
@@ -170,6 +170,104 @@ def test_off_ignored_reads_on():
     state, text = psu(fake)._off_and_confirm(1)
     assert (state, text) == ("on", "CH1 STILL READS ON after OFF was sent twice: switch it off at the front panel")
     assert outp(fake).count("OUTP CH1,OFF") >= 2
+
+
+def test_off_read_on_stays_on_when_the_link_then_dies(clock):
+    """Replies lost from number k on, for every k: once a status that reads on
+    got through, the answer is "on", not "could not be read back"."""
+
+    class LinkDies(Stubborn):
+        def __init__(self, k):
+            super().__init__()
+            self.k, self.replies_due, self.read_on = k, 0, False
+
+        def write(self, line):
+            super().write(line)
+            if line.endswith("?"):
+                self.replies_due += 1
+                if self.replies_due >= self.k:
+                    self._reply = None
+                elif line == "SYST:STAT?":
+                    self.read_on = True
+
+    k, served_all = 0, False
+    while not served_all:
+        k += 1
+        fake = LinkDies(k)
+        fake.ignore_output = True
+        state, _ = psu(fake)._off_and_confirm(1)
+        assert state == ("on" if fake.read_on else "unconfirmed"), k
+        served_all = fake.replies_due < k
+    assert k > 3
+
+
+def test_off_keeps_reading_until_it_reads_off(clock):
+    class SlowToSwitch(Stubborn):
+        reads = 0
+
+        def write(self, line):
+            super().write(line)
+            if line == "SYST:STAT?":
+                self.reads += 1
+                if self.reads == 1:
+                    self._reply = "0x14"  # independent, CH1 still on
+
+    fake = SlowToSwitch()
+    p = psu(fake)
+    p.confirm_s = 1.0
+    assert p._off_and_confirm(1)[0] == "off"
+    assert fake.reads == 2 and outp(fake) == ["OUTP CH1,OFF"]
+
+
+class LosesFirstAck(Stubborn):
+    """The *OPC? after the first `cmd` gets no reply."""
+
+    def __init__(self, cmd):
+        super().__init__()
+        self.cmd, self.lost = cmd, False
+
+    def write(self, line):
+        super().write(line)
+        if line == "*OPC?" and self.sent[-2] == self.cmd and not self.lost:
+            self.lost, self._reply = True, None
+
+
+def test_off_resends_an_unacknowledged_timer_stop():
+    fake = LosesFirstAck("TIME CH1,OFF")
+    assert psu(fake)._off_and_confirm(1, timer=True)[0] == "off"
+    assert fake.sent.count("TIME CH1,OFF") == 2
+
+
+def test_ramp_cleanup_resends_an_unacknowledged_off(clock):
+    class RampLosesOffAck(LoadFake):
+        lost = False
+
+        def write(self, line):
+            super().write(line)
+            if line == "*OPC?" and self.sent[-2] == "OUTP CH1,OFF" and not self.lost:
+                self.lost, self._reply = True, None
+
+    fake = RampLosesOffAck()
+    with pytest.raises(SupplyError, match="CH1 has been switched off"):
+        short_ramp(psu(fake), StopOnCall(5))
+    assert outp(fake).count("OUTP CH1,OFF") == 2 and not fake.out[1]
+
+
+def test_falsy_check_is_still_called(clock):
+    class Falsy(StopOnCall):
+        def __len__(self):
+            return 0
+
+    for n in (1, 5):
+        fake = LoadFake()
+        with pytest.raises(SupplyError, match=": x;"):
+            short_ramp(psu(fake), Falsy(n))
+        assert not fake.out[1]
+
+
+def test_limit_error_starts_without_epoch_or_state():
+    e = LimitError("x")
+    assert (e.epoch, e.state) == (None, None)
 
 
 def test_off_unreadable_but_acknowledged():

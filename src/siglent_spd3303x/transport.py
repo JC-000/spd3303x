@@ -38,6 +38,7 @@ class NoReply(TransportError):
     """A query got no answer. The SPD3303X stays silent on queries it does not
     recognise (it only logs -113 in SYST:ERR? for some of them)."""
 
+
 class Unreachable(TransportError):
     """Every attempt to open a LAN connection to the supply failed."""
 
