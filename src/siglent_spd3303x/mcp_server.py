@@ -20,6 +20,7 @@ rides along in request_state, which the SDK seals and checks.
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import signal
@@ -112,6 +113,15 @@ _live = False
 # Changed by spd_all_off. A question asked, or an answer to it not yet acted
 # on, is dead once this has moved. Compared under _lock.
 _epoch = 0
+# Stopping a running soft start. spd_output and spd_timer with on=false count
+# here, per channel (only on the event loop, never waiting for _lock); a ramp
+# stops when a count it watches has moved, so nothing stays set afterwards. Not
+# _epoch: one channel's switch-off must not cancel open approval prompts.
+_off_requests = {1: 0, 2: 0}
+_ramps_stopped_by_off = 0  # changed under _lock, by the ramp's check
+# Worker threads for spd_all_off and the switch-offs alone, without a bound:
+# calls that wait for the supply or sleep must never keep a stop from starting.
+_off_limiter = anyio.CapacityLimiter(math.inf)
 # Set by SIGTERM/SIGINT: a running soft start stops, and _run starts nothing
 # but a switch-off. Tools that do not go through _run are not held back.
 _stopping = threading.Event()
@@ -395,7 +405,8 @@ def _read_answer(ctx: Context) -> dict:
 
 
 async def _with_approval(ctx: Context, request: str, action: Callable[[SPD3303X], dict],
-                         lasting: bool = True) -> dict | InputRequiredResult:
+                         lasting: bool = True,
+                         answered: Callable[[], None] | None = None) -> dict | InputRequiredResult:
     """Run `action`; if it is over the cap, ask the user (not Claude) to allow
     it, and on approval raise the cap as far as needed and run it again.
     lasting=False approves this one call only (storing a timer step powers
@@ -408,7 +419,10 @@ async def _with_approval(ctx: Context, request: str, action: Callable[[SPD3303X]
 
     At most MAX_ASKS questions; after the last approval the action still runs
     once. If it is then still over the cap the request fails, and approvals
-    already given stay, as for any other request that fails after one."""
+    already given stay, as for any other request that fails after one.
+
+    `answered` is called on the event loop when an elicitation/create prompt
+    has been answered."""
     version = ctx.protocol_version
     by_result = version is not None and is_version_at_least(version, _INPUT_REQUIRED_VERSION)
     once: dict = {}
@@ -438,6 +452,8 @@ async def _with_approval(ctx: Context, request: str, action: Callable[[SPD3303X]
                 raise _unreadable(str(e), "it did not match the approval form") from err
             except Exception as err:
                 raise _could_not_ask(str(e), e.raises, err) from err
+            if answered is not None:
+                answered()
             if answer.action != "accept" or not answer.data.allow:
                 raise _not_approved(str(e))
             await _allow(e.raises, e.tracking, lasting, once, epoch)
@@ -575,6 +591,27 @@ async def spd_set(channel: Literal[1, 2], ctx: Context, volts: float | None = No
     return await _with_approval(ctx, f"set CH{channel} to {' and '.join(p for p in parts if p)}", action)
 
 
+async def _switch_off(channel: int, action: Callable[[SPD3303X], dict]) -> dict:
+    """spd_output and spd_timer with on=false: stop a soft start on the channel
+    at once, then wait for the supply and switch off. It still runs after a
+    cancel."""
+    if channel in _off_requests:  # not CH3, which no soft start drives
+        _off_requests[channel] += 1
+    stopped = _ramps_stopped_by_off
+
+    def run(psu: SPD3303X) -> dict:
+        # While coupled the driver refuses CH2's own switch. If this request
+        # stopped the ramp that had both channels on, it has nothing left to do.
+        if channel == 2 and _ramps_stopped_by_off != stopped:
+            st = psu.status()
+            if st.tracking in ("series", "parallel") and not st.any_output_on:
+                return {"channel": "CH2", "output": False, "confirmed": True,
+                        "note": f"{st.tracking} mode: the soft start was stopped, and CH1 and CH2 read off"}
+        return action(psu)
+
+    return await anyio.to_thread.run_sync(_run, run, None, None, False, limiter=_off_limiter)
+
+
 @mcp.tool(annotations=POWERS_LOAD)
 async def spd_output(channel: Literal[1, 2, 3], on: bool, ctx: Context,
                      expect_volts: float | None = None, expect_amps: float | None = None) -> dict | InputRequiredResult:
@@ -590,12 +627,14 @@ async def spd_output(channel: Literal[1, 2, 3], on: bool, ctx: Context,
     and a switch-on that cannot be confirmed is switched off again. CH3 has no
     remote status, so it is sent unconfirmed. In series or parallel mode CH1
     switches both channels and CH2 is refused. If the channel has a paused
-    timer program, switching on resumes it, so its steps are checked too."""
+    timer program, switching on resumes it, so its steps are checked too.
+    Switching off CH1 or CH2 also stops a spd_ramp running on it (in series or
+    parallel mode, from either channel)."""
     def action(psu: SPD3303X) -> dict:
         return psu.output(channel, on, expect_volts, expect_amps)
 
-    if not on:  # a switch-off that has started still runs after a cancel
-        return await anyio.to_thread.run_sync(_run, action, None, None, False)
+    if not on:
+        return await _switch_off(channel, action)
     return await _with_approval(ctx, f"switch CH{channel} on", action)
 
 
@@ -623,31 +662,37 @@ async def spd_ramp(channel: Literal[1, 2], volts: float, amps: float, seconds: f
     `amps` are per channel (series: the output gets twice `volts`). Refused
     while 'Over current protect!' is on the screen; stops if the supply falls
     more than 10 s behind (it answers slowly). Cancelling the call, a client
-    disconnect, a server shutdown or spd_all_off stops a running ramp and
-    switches the output off; any reply is then an error. After the ramp's last
-    check, just before it ends, a cancel, disconnect or shutdown is too late:
-    the output stays on at `volts`. spd_output with on false does not stop a
-    running ramp (it waits, and gives up after 20 s): use spd_all_off."""
+    disconnect, a server shutdown, spd_all_off, or spd_output or spd_timer
+    with on false for this channel (either channel in series or parallel mode)
+    stops a running ramp and switches the output off; any reply is then an
+    error. After the ramp's last check, just before it ends, a cancel,
+    disconnect or shutdown is too late: the output stays on at `volts`."""
     if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and seconds > RAMP_MAX_S:
         raise ToolError(f"seconds must be at most {RAMP_MAX_S} here; split a longer ramp, or use the CLI")
     started = _epoch  # when the request was made, so that no later spd_all_off is missed
+    offs = dict(_off_requests)  # likewise, and again once a prompt is answered
 
     def action(psu: SPD3303X) -> dict:
         def check() -> None:
+            global _ramps_stopped_by_off
             if _stopping.is_set():
                 raise SupplyError("the server is shutting down")
             if _epoch != started:
                 raise SupplyError("spd_all_off was called")
+            # the mode the ramp's last status read showed
+            for c in (channel,) if psu.last_tracking == "independent" else (1, 2):
+                if _off_requests[c] != offs[c]:
+                    _ramps_stopped_by_off += 1
+                    raise SupplyError(f"a switch-off request for CH{c} was made")
             anyio.from_thread.check_cancelled()
 
         return psu.ramp(channel, volts, amps, seconds, steps=steps, abort_amps=abort_amps,
                         max_seconds=RAMP_MAX_S, check=check)
 
     return await _with_approval(ctx, f"soft-start CH{channel} to {volts:g} V, {amps:g} A limit, over "
-                                     f"{seconds:g} s", action)
+                                     f"{seconds:g} s", action, answered=lambda: offs.update(_off_requests))
 
 
-@mcp.tool(annotations=SAFE_CHANGE)
 def spd_all_off() -> dict:
     """Switch CH1, CH2 and CH3 off, stop any timer program (which would
     otherwise resume at the next switch-on), and confirm CH1 and CH2 read off.
@@ -655,9 +700,9 @@ def spd_all_off() -> dict:
     open: a later yes to it grants and runs nothing. It stops a soft start that
     is running in this server, within about a second. Requests still waiting
     for the supply that would set a setpoint or OCP, switch on, store a timer
-    step or start a timer or soft start are cancelled. Waiting spd_tracking,
-    spd_save, spd_recall, spd_display and spd_lan_config calls are not, and
-    may still run afterwards."""
+    step, start a timer or soft start, recall a memory or change the tracking
+    mode are cancelled. Waiting spd_save, spd_display, spd_lan_config and
+    read-only calls still run."""
     _cancel_questions()  # at once, not after waiting for the supply
     ended = False
     try:
@@ -680,6 +725,17 @@ def spd_all_off() -> dict:
     return result
 
 
+# The tool is async so that the epoch moves, and a running ramp stops, without
+# waiting for a worker thread; the rest runs on a thread from _off_limiter.
+async def _all_off_tool() -> dict:
+    _cancel_questions()
+    return await anyio.to_thread.run_sync(spd_all_off, limiter=_off_limiter)
+
+
+_all_off_tool.__name__ = "spd_all_off"  # the SDK names the input schema after it
+mcp.add_tool(_all_off_tool, name="spd_all_off", description=spd_all_off.__doc__, annotations=SAFE_CHANGE)
+
+
 @mcp.tool(annotations=POWERS_LOAD)
 def spd_tracking(mode: Literal["independent", "series", "parallel"]) -> dict:
     """Set the channel coupling. Series: CH2 follows CH1 and the output is
@@ -688,7 +744,10 @@ def spd_tracking(mode: Literal["independent", "series", "parallel"]) -> dict:
     load at up to 6.4 A, output on CH1, and CH2's terminals are live too. Never
     choose parallel mode with a wire from CH1- to CH2+ (series wiring on
     supplies without the internal link): in parallel mode it shorts CH2. Refused while CH1 or CH2 is on."""
+    epoch = _epoch
     with supply() as psu:
+        if epoch != _epoch:  # as in _run
+            raise _cancelled()
         result = psu.set_tracking(mode).to_dict()
     # an approval was worked out for the old mode (series doubles CH1's volts)
     _clear_overrides()
@@ -714,7 +773,10 @@ def spd_recall(slot: Literal[1, 2, 3, 4, 5]) -> dict:
     output on anyway, everything is switched off again. Returns the recalled
     setpoints, OCP and mode, and warns if they break the limits. A change of
     tracking mode ends any approvals, as spd_tracking does."""
+    epoch = _epoch
     with supply() as psu:
+        if epoch != _epoch:  # as in _run
+            raise _cancelled()
         result = psu.recall(slot)
     if result.get("tracking_changed"):
         _clear_overrides()  # as spd_tracking does
@@ -777,12 +839,13 @@ async def spd_timer(channel: Literal[1, 2], on: bool, ctx: Context) -> dict | In
     on by itself and steps through the program, then switches it off at the
     end: confirm with the user what is wired, as for spd_output. Every step is
     checked against the limits first (above this project's cap the user is
-    asked directly). Independent mode only. Stopping switches the output off."""
+    asked directly). Independent mode only. Stopping switches the output off,
+    and stops a spd_ramp running on that channel."""
     def action(psu: SPD3303X) -> dict:
         return psu.timer(channel, on)
 
-    if not on:  # a switch-off that has started still runs after a cancel
-        return await anyio.to_thread.run_sync(_run, action, None, None, False)
+    if not on:
+        return await _switch_off(channel, action)
     return await _with_approval(ctx, f"start CH{channel}'s timer program", action)
 
 
@@ -862,7 +925,15 @@ def main() -> None:
         sys.exit(2)
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, _stop)
-    mcp.run("stdio")
+    anyio.run(_serve)
+
+
+async def _serve() -> None:
+    # The SDK reads stdin and writes the replies on threads of AnyIO's default
+    # limiter, which every sync tool shares: with 40 calls asleep or waiting, a
+    # stop would not even be read. So that limiter gets no bound.
+    anyio.to_thread.current_default_thread_limiter().total_tokens = math.inf
+    await mcp.run_stdio_async()
 
 
 if __name__ == "__main__":

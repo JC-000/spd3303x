@@ -257,8 +257,8 @@ class Server:
     def lines(self):
         return self.log.read_text().splitlines()
 
-    def wait_for(self, text):
-        end = time.monotonic() + 8
+    def wait_for(self, text, within=8):
+        end = time.monotonic() + within
         while not any(line.startswith(text) for line in self.lines()):
             assert time.monotonic() < end and self.p.poll() is None, f"no {text!r} in the log"
             time.sleep(0.05)
@@ -434,3 +434,212 @@ def test_correct_calls_still_work_and_still_ask(fake, version):
 
     asyncio.run(go())
     assert len(asked) == 1 and fake.sp[1] == [20.0, 0.1]
+
+
+# ---- a switch-off request and a running ramp ------------------------------
+
+OFF_TOOLS = pytest.mark.parametrize("tool", ["spd_output", "spd_timer"])
+
+
+def off(c, tool="spd_output", channel=1):
+    return c.call_tool(tool, {"channel": channel, "on": False})
+
+
+@BOTH
+@OFF_TOOLS
+def test_a_switch_off_stops_a_running_ramp(fake, version, tool):
+    async def go():
+        async with client(version) as c:
+            task = asyncio.create_task(c.call_tool("spd_ramp", RAMP))
+            await asyncio.sleep(1.5)
+            assert fake.out[1]
+            epoch = srv._epoch
+            r = await asyncio.wait_for(off(c, tool), 3)
+            assert not r.is_error, r.content[0].text
+            ramp = await task
+            text = ramp.content[0].text
+            assert ramp.is_error and "a switch-off request for CH1" in text and "switched off" in text
+            assert srv._epoch == epoch  # open prompts stay
+            # nothing stays set: the next ramp runs
+            r = await c.call_tool("spd_ramp", {**RAMP, "seconds": 2})
+            assert not r.is_error and fake.out[1] and fake.sp[1][0] == 12.0
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("channel", [2, 3])
+def test_a_switch_off_of_another_channel_leaves_a_ramp_alone(fake, channel):
+    async def go():
+        async with client(OLD) as c:
+            task = asyncio.create_task(c.call_tool("spd_ramp", {**RAMP, "seconds": 2}))
+            await asyncio.sleep(0.5)
+            await off(c, channel=channel)  # waits for the ramp, as before
+            assert not (await task).is_error
+
+    asyncio.run(go())
+    assert fake.out[1] and fake.sp[1][0] == 12.0
+
+
+@pytest.mark.parametrize("mode", ["1", "2"], ids=["series", "parallel"])
+@pytest.mark.parametrize("tool", ["spd_output", "spd_timer"])
+def test_a_switch_off_of_ch2_stops_a_coupled_ramp(fake, mode, tool):
+    fake.write(f"OUTP:TRACK {mode}")
+
+    async def go():
+        async with client(OLD) as c:
+            task = asyncio.create_task(c.call_tool("spd_ramp", {**RAMP, "volts": 6}))  # within the series cap
+            await asyncio.sleep(1.5)
+            assert fake.out[1]
+            r = await asyncio.wait_for(off(c, tool, 2), 3)
+            assert not r.is_error, r.content[0].text
+            ramp = await task
+            assert ramp.is_error and "a switch-off request for CH2" in ramp.content[0].text
+
+    asyncio.run(go())
+    assert not fake.out[1] and not fake.out[2]
+
+
+def test_a_switch_off_stops_a_ramp_that_is_still_waiting(fake):
+    async def go():
+        async with client(OLD) as c:
+            srv._lock.acquire()
+            try:
+                ramp = asyncio.create_task(c.call_tool("spd_ramp", RAMP))
+                await asyncio.sleep(0.2)
+                stop = asyncio.create_task(off(c))
+                await asyncio.sleep(0.2)
+            finally:
+                srv._lock.release()
+            assert not (await stop).is_error
+            r = await asyncio.wait_for(ramp, 3)
+            assert r.is_error and "a switch-off request for CH1" in r.content[0].text
+
+    asyncio.run(go())
+    assert not fake.out[1]
+
+
+@BOTH
+def test_a_switch_off_does_not_cancel_an_open_prompt(fake, version):
+    async def go():
+        answer = asyncio.Event()
+
+        async def user(context, params):
+            await answer.wait()
+            return ElicitResult(action="accept", content={"allow": True})
+
+        async with client(version, user) as c:
+            task = asyncio.create_task(c.call_tool("spd_ramp", {**RAMP, "volts": 20, "seconds": 2}))
+            await asyncio.sleep(0.4)
+            assert not (await off(c)).is_error
+            answer.set()
+            r = await task
+            assert not r.is_error, r.content[0].text
+
+    asyncio.run(go())
+    assert fake.out[1] and fake.sp[1][0] == 20.0
+
+
+# ---- spd_recall and spd_tracking queued before spd_all_off ----------------
+
+QUEUED = [("spd_recall", {"slot": 3}, "*RCL"), ("spd_tracking", {"mode": "series"}, "OUTP:TRACK")]
+
+
+async def queued_before_all_off(c, tool, arguments):
+    srv._lock.acquire()
+    try:
+        task = asyncio.create_task(c.call_tool(tool, arguments))
+        await asyncio.sleep(0.2)
+        stop = asyncio.create_task(c.call_tool("spd_all_off", {}))
+        await asyncio.sleep(0.2)
+    finally:
+        srv._lock.release()
+    assert not (await stop).is_error
+    return await task
+
+
+@BOTH
+@pytest.mark.parametrize("tool, arguments, command", QUEUED, ids=[q[0] for q in QUEUED])
+def test_a_queued_recall_or_tracking_does_not_run_after_all_off(fake, version, tool, arguments, command):
+    async def go():
+        async with client(version) as c:
+            r = await queued_before_all_off(c, tool, arguments)
+            assert r.is_error and "cancelled by spd_all_off" in r.content[0].text
+            assert not [w for w in writes(fake) if w.startswith(command)]
+            # a new request afterwards runs
+            fake.sent.clear()
+            assert not (await c.call_tool(tool, arguments)).is_error
+            assert [w for w in writes(fake) if w.startswith(command)]
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("tool, arguments", [("spd_recall", {"slot": 3}), ("spd_tracking", {"mode": "series"})])
+def test_recall_and_tracking_check_the_epoch_under_the_lock(fake, monkeypatch, tool, arguments):
+    """The order forced: all-off's bump arrives while the call waits for the supply."""
+    errors = []
+
+    def call():
+        try:
+            getattr(srv, tool)(**arguments)
+        except Exception as e:
+            errors.append(str(e))
+
+    srv._lock.acquire()
+    try:
+        thread = threading.Thread(target=call)
+        thread.start()
+        time.sleep(0.2)
+        srv._cancel_questions()
+    finally:
+        srv._lock.release()
+    thread.join(5)
+    assert errors and "cancelled by spd_all_off" in errors[0]
+    assert not writes(fake)
+
+
+# ---- spd_all_off and the switch-offs with no worker thread to spare -------
+
+@asynccontextmanager
+async def no_spare_thread():
+    """Every thread of AnyIO's default limiter taken by a blocked call."""
+    release = threading.Event()
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    async with anyio.create_task_group() as tg:
+        for _ in range(int(limiter.total_tokens)):
+            tg.start_soon(anyio.to_thread.run_sync, release.wait)
+        await asyncio.sleep(0.2)
+        assert not limiter.available_tokens
+        try:
+            yield
+        finally:
+            release.set()
+
+
+@BOTH
+@pytest.mark.parametrize("tool, arguments", [("spd_all_off", {}), ("spd_output", {"channel": 1, "on": False}),
+                                             ("spd_timer", {"channel": 1, "on": False})],
+                         ids=["all off", "output off", "timer off"])
+def test_stopping_a_ramp_needs_no_default_worker_thread(fake, version, tool, arguments):
+    async def go():
+        async with client(version) as c:
+            ramp = asyncio.create_task(c.call_tool("spd_ramp", RAMP))
+            await asyncio.sleep(1.5)
+            assert fake.out[1]
+            async with no_spare_thread():
+                r = await asyncio.wait_for(c.call_tool(tool, arguments), 3)
+                assert not r.is_error, r.content[0].text
+                assert (await asyncio.wait_for(ramp, 3)).is_error
+                assert not fake.out[1]
+
+    asyncio.run(go())
+
+
+def test_all_off_is_read_over_stdio_with_many_slow_calls_running(server):
+    """The SDK reads stdin in a worker thread of the default limiter too."""
+    server.request("tools/call", name="spd_ramp", arguments=RAMP)
+    server.wait_for("OUTP CH1,ON")
+    for _ in range(45):  # more than the default 40 threads, each asleep for 6 s
+        server.request("tools/call", name="spd_measure", arguments={"channel": 2, "count": 2, "interval_s": 6})
+    time.sleep(1)
+    server.request("tools/call", name="spd_all_off", arguments={})
+    server.wait_for("OUTP CH1,OFF", within=3)
