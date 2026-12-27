@@ -4,6 +4,7 @@ annotations, tool results and argument schemas. Simulated supply only."""
 import asyncio
 import copy
 import json
+import threading
 import time
 import types
 
@@ -263,12 +264,12 @@ def test_recall_warns_against_the_cap_once_the_approvals_end(fake, version):
     assert "approvals ended" in result["warning"] and "switching on will ask" in result["warning"]
 
 
-def test_recall_in_the_same_mode_ends_approvals_too(fake):
+def test_recall_in_the_same_mode_keeps_approvals(fake):
     run(srv.spd_set(1, Ctx(True), volts=6))
     slot(fake, 2, 6.0, 0)
     result = srv.spd_recall(2)
-    assert not srv._overrides and result["overrides"] == "cleared (by the recall)"
-    assert "above the limit of 5 V" in result["warning"]
+    assert srv._overrides == {"ch1_volts": 6.0} and "overrides" not in result
+    assert "warning" not in result  # the approval still applies to the recalled value
 
 
 def test_recall_within_the_cap_has_no_warning(fake):
@@ -295,6 +296,7 @@ def test_a_recall_that_fails_ends_approvals(fake, monkeypatch, failing):
 
 
 def test_recall_still_succeeds_when_the_second_check_cannot_be_made(fake, monkeypatch):
+    fake.track = 1  # the recall changes the mode, so the approvals end and it checks again
     run(srv.spd_set(1, Ctx(True), volts=6))
     slot(fake, 2, 3.0, 0)
 
@@ -426,8 +428,8 @@ def test_booleans_are_not_numbers(fake, version):
 
 
 @pytest.mark.parametrize("tool, name, low, high", [
-    ("spd_set", "volts", 0, 32), ("spd_set", "amps", 0, 3.2), ("spd_output", "expect_volts", 0, 32),
-    ("spd_output", "expect_amps", 0, 3.2), ("spd_ramp", "volts", 0, 32), ("spd_ramp", "amps", 0, 3.2),
+    ("spd_set", "volts", 0, 32), ("spd_set", "amps", 0, 3.2),
+    ("spd_ramp", "volts", 0, 32), ("spd_ramp", "amps", 0, 3.2),
     ("spd_ramp", "seconds", 1, 60), ("spd_ramp", "steps", 2, 200), ("spd_ocp", "amps", 0.001, 3.5),
     ("spd_timer_set", "volts", 0, 32), ("spd_timer_set", "amps", 0, 3.2), ("spd_timer_set", "seconds", 0, 10000),
     ("spd_measure", "count", 1, 600), ("spd_measure", "interval_s", 0, 60),
@@ -542,3 +544,93 @@ def test_measure_in_parallel_mode_says_the_cc_flag_means_nothing(fake):
     assert "parallel mode" in srv.spd_measure(1)["note"]
     fake.track = 0
     assert "note" not in srv.spd_measure(1)
+
+
+# ---- fix pass 2: lead's decisions at G1 --------------------------------------------
+
+@pytest.mark.parametrize("why", ["output on", "bad slot", "status lost"])
+def test_a_recall_refused_before_it_is_sent_keeps_approvals(fake, monkeypatch, why):
+    run(srv.spd_set(1, Ctx(True), volts=6))
+    if why == "output on":
+        run(srv.spd_output(1, True, Ctx(True), 6))
+    if why == "status lost":
+        calls = []
+        write = fake.write
+
+        def lossy(line):
+            write(line)
+            if line == "SYST:STAT?":
+                calls.append(line)
+                if len(calls) == 2:  # the recall's own first read, after supply()'s
+                    fake._reply = None
+
+        monkeypatch.setattr(fake, "write", lossy)
+    with pytest.raises(srv.ToolError):
+        srv.spd_recall(9 if why == "bad slot" else 2)
+    assert not any(line.startswith("*RCL") for line in fake.sent)
+    assert srv._overrides == {"ch1_volts": 6.0}
+
+
+class Busy:
+    """_lock as another call leaves it: free only to one that waits over a minute."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+
+    def acquire(self, blocking=True, timeout=-1):
+        return timeout >= 60 and self.lock.acquire(timeout=timeout)
+
+    def release(self):
+        self.lock.release()
+
+    def __enter__(self):
+        self.lock.acquire()
+
+    def __exit__(self, *exc):
+        self.lock.release()
+
+
+@pytest.mark.parametrize("tool, channel", [("spd_output", 1), ("spd_output", 2), ("spd_output", 3),
+                                           ("spd_timer", 1), ("spd_timer", 2)])
+def test_a_switch_off_waits_as_long_as_all_off(fake, monkeypatch, tool, channel):
+    monkeypatch.setattr(srv, "_lock", Busy())
+    is_error, text = call(NEW, User(), tool, channel=channel, on=False)
+    assert not is_error, text
+
+
+def test_a_switch_on_does_not_wait_longer(fake, monkeypatch):
+    monkeypatch.setattr(srv, "_lock", Busy())
+    is_error, text = call(NEW, User(), "spd_output", channel=1, on=True)
+    assert is_error and "busy" in text
+
+
+UNUSABLE = [{"expect_volts": 33}, {"expect_volts": -1}, {"expect_amps": 3.3}, {"expect_volts": True},
+            {"expect_amps": False}, {"expect_volts": 33, "expect_amps": True}]
+
+
+@BOTH
+@pytest.mark.parametrize("arguments", UNUSABLE, ids=str)
+def test_a_switch_off_is_not_refused_over_expect_arguments(fake, version, arguments):
+    fake.out[1] = True
+    result = data(version, "spd_output", channel=1, on=False, **arguments)
+    assert result["output"] is False and not fake.out[1]
+    assert all(name in result["note"] for name in arguments) and "ignored" in result["note"]
+
+
+def test_a_plain_switch_off_has_no_ignored_note(fake):
+    fake.out[1] = True
+    assert "ignored" not in str(data(NEW, "spd_output", channel=1, on=False))
+
+
+@BOTH
+@pytest.mark.parametrize("arguments, message", [
+    ({"expect_volts": 33}, "Input should be less than or equal to 32"),
+    ({"expect_volts": -1}, "Input should be greater than or equal to 0"),
+    ({"expect_amps": 3.3}, "Input should be less than or equal to 3.2"),
+    ({"expect_volts": True}, "a number is needed here, not true or false"),
+    ({"expect_amps": False}, "a number is needed here, not true or false"),
+], ids=str)
+def test_a_switch_on_still_refuses_them(fake, version, arguments, message):
+    is_error, text = call(version, User(), "spd_output", channel=1, on=True, **arguments)
+    assert is_error and message in text and next(iter(arguments)) in text
+    assert not fake.sent

@@ -29,7 +29,7 @@
 ## B18
 - target: docs/safety.md "Recall" and "How long it lasts"; docs/mcp-tools.md spd_recall row; docs/protocol-notes.md (the sentence on recall ending approvals)
 - no longer true: only a recall that changes the tracking mode ends approvals.
-- now true: A recall ends any approvals, whatever its outcome (also one that fails or is refused). Its warning is worked out against the project's cap without them. Refused while a timer program is paused; says when nothing changed. A failed read after *RCL switches CH1 and CH2 off and leaves CH3; an output reading on after the recall switches everything off, CH3 included.
+- now true: A recall ends approvals if it fails after *RCL was sent, or changes the tracking mode (its warning is then worked out against the project's cap without them). A recall refused before anything is sent, or one that leaves the mode as it was, keeps them, and they apply to the recalled values as the cap does. Refused while a timer program is paused; says when nothing changed. A failed read after *RCL switches CH1 and CH2 off and leaves CH3; an output reading on after the recall switches everything off, CH3 included.
 
 ## C1
 - target: docs/safety.md, "How long it lasts"
@@ -41,7 +41,7 @@
 
 ## C9
 - target: docs/mcp-tools.md, spd_save and spd_tracking; docs/safety.md "How long it lasts"
-- now true: spd_save says the save is unconfirmed. spd_tracking is refused while CH1 or CH2 is on or a timer program is paused, ends approvals, and says overrides "cleared" when there were any. Approvals end once the outputs have been on and are all off again, at spd_all_off, at a tracking mode change, or at a recall.
+- now true: spd_save says the save is unconfirmed. spd_tracking is refused while CH1 or CH2 is on or a timer program is paused, ends approvals, and says overrides "cleared" when there were any. Approvals end once the outputs have been on and are all off again, at spd_all_off, at a tracking mode change, or when a recall fails after it was sent.
 
 ## B25
 - target: README.md and docs/mcp-tools.md, required OCP
@@ -58,3 +58,7 @@
 ## B7, B8 (limits of the prompt)
 - target: docs/safety.md, "Approve" and "How long it lasts"
 - now true: The prompt's state line describes the moment of asking; an output switched on after that is changed live by the yes. An approval used up where the server cannot see it (on and off again at the front panel, by the CLI or by another server, between two calls) stays in force.
+
+## Switch-offs (W3b fix pass 2)
+- target: docs/mcp-tools.md, spd_output, spd_timer and spd_all_off
+- now true: spd_output and spd_timer with on false wait for a busy supply as long as spd_all_off does (90 s); other calls wait 20 s. With on false, expect_volts and expect_amps are ignored, whatever number or boolean they hold, and the reply says so; their range is checked only when switching on and is not in the tool schema.

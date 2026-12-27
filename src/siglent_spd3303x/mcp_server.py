@@ -7,8 +7,8 @@ Limits from the environment are this project's cap. A setpoint or switch-on
 above the cap is put to the user through MCP elicitation, a prompt the client
 shows the user and Claude cannot answer. An approval raises the cap only as far
 as the request needed, and lasts until CH1 and CH2 have been on and are all off
-again, the tracking mode changes, a memory is recalled, or spd_all_off (which
-also cancels any question still open). An approval for CH3 covers one
+again, the tracking mode changes, a memory recall fails after it was sent, or
+spd_all_off (which also cancels any question still open). An approval for CH3 covers one
 switch-on. A client that cannot elicit gets a refusal.
 
 How the prompt travels depends on the negotiated protocol. Up to 2025-11-25 the
@@ -42,7 +42,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import (CallToolResult, ElicitRequest, ElicitRequestFormParams, ElicitResult,
                        InputRequiredResult, TextContent, ToolAnnotations)
 from mcp_types.version import is_version_at_least
-from pydantic import BaseModel, BeforeValidator, Field, ValidationError
+from pydantic import BaseModel, BeforeValidator, Field, TypeAdapter, ValidationError, WrapValidator
 
 from .firmware import FirmwareCheckError, compare, fetch_page
 from .supply import (HW_MAX_AMPS, HW_MAX_VOLTS, OCP_OFF_AMPS, SPD3303X, TIMER_MAX_S, Limits, LimitError,
@@ -51,6 +51,9 @@ from .transport import TransportError
 
 # How long an approval prompt can be answered, on either protocol.
 APPROVAL_TTL_S = 3600
+# How long a switch-off (spd_all_off, spd_output or spd_timer with on=false)
+# waits for a call that holds the supply; other calls wait 20 s.
+OFF_WAIT_S = 90
 
 mcp = MCPServer(
     "spd3303x",
@@ -71,8 +74,8 @@ mcp = MCPServer(
         "under 'cap'. A request above it makes the server ask the user directly for "
         "approval; if they decline, do not look for a way around it, tell them what was "
         "refused. Approvals show under 'overrides' and end once the outputs have been on and "
-        "are all off again, at spd_all_off, when the tracking mode changes, or at a "
-        "spd_recall. An approval for CH3 covers one switch-on. Do not run the spd3303x CLI or this driver from a shell "
+        "are all off again, at spd_all_off, when the tracking mode changes, or when a "
+        "spd_recall fails after it was sent. An approval for CH3 covers one switch-on. Do not run the spd3303x CLI or this driver from a shell "
         "to change setpoints or switch outputs: that goes around the cap. "
         "Limits "
         "bound setpoints, not the current that flows: at a few mA the supply's current limit "
@@ -245,6 +248,22 @@ RampSteps = Annotated[int, Field(ge=2, le=200), NOT_BOOL]
 TimerSeconds = Annotated[int, Field(ge=0, le=TIMER_MAX_S), NOT_BOOL]
 Count = Annotated[int, Field(ge=1, le=600), NOT_BOOL]
 Interval = Annotated[float, Field(ge=0, le=60), NOT_BOOL]
+# spd_output's expect_*: no range in the schema, and booleans are let through, so
+# that nothing in them can refuse a switch-off. The tool checks them as Volts and
+# Amps when it switches on.
+Unchecked = Annotated[float, WrapValidator(lambda value, number: value if isinstance(value, bool)
+                                           else number(value))]
+
+
+def _check_expected(expect_volts: float | None, expect_amps: float | None) -> None:
+    problems = []
+    for name, kind, value in (("expect_volts", Volts, expect_volts), ("expect_amps", Amps, expect_amps)):
+        try:
+            TypeAdapter(kind | None).validate_python(value)
+        except ValidationError as e:
+            problems.append(f"{name}: {e.errors()[0]['msg']}")
+    if problems:
+        raise ToolError("; ".join(problems))
 
 
 @contextmanager
@@ -308,12 +327,12 @@ class Approval(BaseModel):
 
 
 def _run(action: Callable[[SPD3303X], dict], once: dict | None = None, epoch: int | None = None,
-         cancellable: bool = True) -> dict:
+         cancellable: bool = True, wait_s: float = 20) -> dict:
     """Run `action` on the supply, in a worker thread. `epoch`: _epoch when the
     request was made, or when it last asked the user something. `cancellable`:
     do not run the action if the request has been cancelled or the server is
     shutting down; False for a switch-off, which still runs."""
-    with supply(once=once) as psu:
+    with supply(once=once, wait_s=wait_s) as psu:
         if epoch is not None and epoch != _epoch:  # under _lock: no gap before the action
             raise _cancelled()
         if cancellable:
@@ -773,12 +792,13 @@ async def _switch_off(channel: int, action: Callable[[SPD3303X], dict]) -> dict:
                         "note": f"{st.tracking} mode: the soft start was stopped, and CH1 and CH2 read off"}
         return action(psu)
 
-    return await anyio.to_thread.run_sync(_run, run, None, None, False, limiter=_off_limiter)
+    return await anyio.to_thread.run_sync(_run, run, None, None, False, OFF_WAIT_S, limiter=_off_limiter)
 
 
 @mcp.tool(annotations=POWERS_AGAIN)
 async def spd_output(channel: AnyChannel, on: bool, ctx: Context,
-                     expect_volts: Volts | None = None, expect_amps: Amps | None = None) -> dict | InputRequiredResult:
+                     expect_volts: Unchecked | None = None,
+                     expect_amps: Unchecked | None = None) -> dict | InputRequiredResult:
     """Switch an output on or off. When switching CH1 or CH2 on, pass
     expect_volts and expect_amps: the setpoints you set or the user confirmed.
     The switch-on is refused (or undone) unless the live setpoints match them,
@@ -799,12 +819,21 @@ async def spd_output(channel: AnyChannel, on: bool, ctx: Context,
     CH3 disabled, each switch-on of it asks the user. Switching off CH1 or CH2
     also stops a spd_ramp running on it (in series or parallel mode, from
     either channel). Switching off a channel whose timer is running only
-    pauses the program, and the reply says so."""
+    pauses the program, and the reply says so. With on false, expect_volts and
+    expect_amps are ignored, whatever their value, and the reply says so."""
+    if not on:
+        result = await _switch_off(channel, lambda psu: psu.output(channel, False))
+        given = [name for name, value in (("expect_volts", expect_volts), ("expect_amps", expect_amps))
+                 if value is not None]
+        if given:
+            ignored = f"{' and '.join(given)} ignored: they are only checked when switching on"
+            result["note"] = "; ".join(filter(None, (result.get("note"), ignored)))
+        return result
+    _check_expected(expect_volts, expect_amps)
+
     def action(psu: SPD3303X) -> dict:
         return psu.output(channel, on, expect_volts, expect_amps)
 
-    if not on:
-        return await _switch_off(channel, action)
     return await _with_approval(ctx, f"switch CH{channel} on", action, lasting=channel != 3,
                                 channel=channel)
 
@@ -886,7 +915,7 @@ def spd_all_off() -> dict:
     try:
         # turning off needs no limits, so a bad setting cannot block it; wait
         # longer than other calls for one in progress (a LAN reconnect) to end
-        with supply(Limits(), wait_s=90) as psu:
+        with supply(Limits(), wait_s=OFF_WAIT_S) as psu:
             try:
                 result = psu.all_off()
             finally:
@@ -957,23 +986,34 @@ def spd_recall(slot: Slot) -> dict:
     warning says what breaks the limits: switching on will ask. If reading back
     fails after the recall was sent, CH1 and CH2 are switched off (CH3, which a
     recall does not change, is left alone); if an output reads on after the
-    recall, everything is switched off, CH3 included. A recall ends any
-    approvals above the cap, also one that fails or is refused."""
+    recall, everything is switched off, CH3 included. Approvals above the cap
+    end if the recall fails after it was sent, or changes the tracking mode. A
+    recall refused before anything is sent, or one that leaves the mode as it
+    was, keeps them, and they apply to the recalled values as the cap does."""
     epoch = _epoch
     with supply() as psu:
         if epoch != _epoch:  # as in _run
             raise _cancelled()
         approved = bool(_overrides)
+        sent = False  # True once *RCL may have reached the supply
+        write = psu.write
+
+        def watched(cmd: str) -> None:
+            nonlocal sent
+            sent = sent or cmd.startswith("*RCL")
+            write(cmd)
+
+        psu.write = watched
         try:
             result = psu.recall(slot)
-        finally:  # a recall that failed may have changed the tracking mode too
+        except BaseException:
+            if sent:  # it may have changed the tracking mode before it failed
+                _clear_overrides()
+            raise
+        # the driver has read the mode before and after
+        if result.get("tracking_changed"):
             _clear_overrides()
-        changed = result.get("tracking_changed")
-        if changed:
             result["overrides"] = "cleared (the tracking mode changed)"
-        elif approved:
-            result["overrides"] = "cleared (by the recall)"
-        if approved or changed:
             _recheck_recall(psu, result, approved)
     return result
 
