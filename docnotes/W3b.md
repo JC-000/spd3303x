@@ -11,12 +11,12 @@
 ## B8
 - target: docs/safety.md, "Approve"
 - no longer true: "the cap rises only as far as that request needs"
-- now true: Limits are per quantity, so an approval opens any combination within them. The prompt states the resulting limits ("CH1 up to 12 V and up to 3 A, in any combination", series or parallel totals, OCP levels), including approvals already in force.
+- now true: Limits are per quantity, so an approval opens any combination within them. The prompt states the resulting limits ("CH1 up to 12 V and up to 3 A, in any combination", series or parallel totals, OCP levels), including approvals already in force. In series and parallel mode a raised setpoint limit states both channels and the total; in parallel mode an OCP level is stated for CH1, whose setting guards the output. If another approval is given while a prompt is open, so that the two would open more than either said, the later yes is refused, nothing is run and the request has to be made again.
 
 ## B10
 - target: docs/safety.md, "Approve"
 - no longer true: a prompt can be answered for 10 minutes (newer protocol only).
-- now true: A prompt can be answered for 60 minutes on both protocols, and says so. A later yes is refused, nothing is changed and the request has to be made again. On the older protocol an unanswered prompt still leaves the call waiting.
+- now true: A prompt can be answered for 60 minutes on both protocols, and says so. A later yes is refused, nothing is changed and the request has to be made again. On the older protocol an unanswered prompt still leaves the call waiting. Time the computer sleeps counts.
 
 ## B14
 - target: docs/mcp-tools.md, annotations table
@@ -37,7 +37,7 @@
 
 ## C8
 - target: docs/mcp-tools.md, spd_measure (and the example session, which shows "CV")
-- now true: The reply has output (true/false) and mode (CV/CC, null when off), both null if the status could not be read, and a note when the output is off.
+- now true: The reply has output (true/false) and mode (CV/CC, null when off), both null if the status could not be read, and a note when the output is off, or when it is on in parallel mode (the CV/CC flag is not reliable there).
 
 ## C9
 - target: docs/mcp-tools.md, spd_save and spd_tracking; docs/safety.md "How long it lasts"
@@ -54,3 +54,7 @@
 ## C10
 - target: docs/mcp-tools.md, tool arguments
 - now true: Numeric arguments have ranges in the tool schemas and refuse true/false. No progress is reported during spd_ramp (deferred): a client whose request timeout is shorter than a ramp cancels it, and the ramp then switches off.
+
+## B7, B8 (limits of the prompt)
+- target: docs/safety.md, "Approve" and "How long it lasts"
+- now true: The prompt's state line describes the moment of asking; an output switched on after that is changed live by the yes. An approval used up where the server cannot see it (on and off again at the front panel, by the CLI or by another server, between two calls) stays in force.

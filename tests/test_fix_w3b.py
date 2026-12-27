@@ -11,6 +11,7 @@ import pytest
 
 import siglent_spd3303x.mcp_server as srv
 from siglent_spd3303x.transport import NoReply
+from mcp.types import ElicitResult
 
 from test_mcp_protocol import BOTH, NEW, OLD, User, call, client, fake, state, writes  # noqa: F401
 from test_mcp_overrides import Ctx
@@ -156,11 +157,16 @@ def test_a_timer_step_prompt_opens_nothing(fake, version):
 
 # ---- B10 ---------------------------------------------------------------------------
 
-def later(monkeypatch, seconds):
-    """Make the server's clock (not the event loop's) read `seconds` ahead."""
+def later(monkeypatch, seconds, clocks=("monotonic", "time")):
+    """Make the server's `clocks` (not the event loop's) read `seconds` ahead."""
     offset = [0.0]
-    monkeypatch.setattr(srv, "time", types.SimpleNamespace(
-        monotonic=lambda: time.monotonic() + offset[0], sleep=time.sleep))
+    real = {"monotonic": time.monotonic, "time": time.time}  # before any test patches them
+
+    def clock(name):
+        return lambda: real[name]() + (offset[0] if name in clocks else 0.0)
+
+    monkeypatch.setattr(srv, "time", types.SimpleNamespace(monotonic=clock("monotonic"), time=clock("time"),
+                                                           sleep=time.sleep))
     return lambda _n: offset.__setitem__(0, seconds)
 
 
@@ -444,3 +450,95 @@ def test_out_of_range_is_refused_with_nothing_sent(fake, version):
                             ("spd_ramp", {"channel": 1, "volts": 1, "amps": 0.1, "seconds": 61})):
         assert call(version, User(), tool, **arguments)[0]
     assert not fake.sent
+
+
+# ---- review F1: a coupled output is stated whole ------------------------------------
+
+@BOTH
+def test_a_second_series_prompt_states_the_approvals_in_force(fake, version):
+    fake.track = 1
+    assert not call(version, User(True), "spd_set", channel=1, volts=1, amps=2.0)[0]
+    fake.sp = {1: [3.0, 0.1], 2: [3.0, 0.1]}  # turned up at the front panel
+    asked = prompt(version, "spd_output", channel=1, on=True)
+    assert ("Allowing it opens: CH1 up to 5 V and up to 2 A, CH2 up to 5 V and up to 2 A, "
+            "the series output (CH1- to CH2+) up to 6 V, in any combination.") in asked
+
+
+@pytest.mark.parametrize("track, first, second, total", [
+    (1, {"volts": 20}, {"amps": 2}, "the series output (CH1- to CH2+) up to 40 V"),
+    (2, {"amps": 2}, {"volts": 8}, "the combined parallel current up to 4 A"),
+], ids=["series", "parallel"])
+def test_a_coupled_prompt_states_the_total_it_did_not_raise(fake, track, first, second, total):
+    fake.track = track
+    assert not call(NEW, User(True), "spd_set", channel=1, **first)[0]
+    assert total in prompt(NEW, "spd_set", channel=1, **second)
+
+
+# ---- review F2: two prompts open at once --------------------------------------------
+
+@BOTH
+def test_two_open_prompts_cannot_add_up_to_more_than_either_said(fake, version):
+    asked = []
+
+    async def go():
+        both = asyncio.Event()
+
+        async def user(context, params):
+            asked.append(params.message)
+            if len(asked) == 2:
+                both.set()
+            if len(asked) <= 2:
+                await both.wait()
+            return ElicitResult(action="accept", content={"allow": True})
+
+        async with client(version, user) as c:
+            pair = await asyncio.gather(c.call_tool("spd_set", {"channel": 1, "volts": 30, "amps": 0.1}),
+                                        c.call_tool("spd_set", {"channel": 1, "volts": 3, "amps": 3}))
+            granted = dict(srv._overrides)
+            again = await c.call_tool("spd_set", {"channel": 1, "volts": 30, "amps": 3})
+            return pair, granted, again
+
+    pair, granted, again = run(go())
+    refused = [r for r in pair if r.is_error]
+    assert len(refused) == 1, [r.content[0].text for r in pair]
+    text = refused[0].content[0].text
+    assert "another approval was given while this prompt was open" in text
+    assert "nothing was changed on the supply" in text and "Make the request again" in text
+    assert granted in ({"ch1_volts": 30.0}, {"ch1_amps": 3.0})
+    assert len(asked) == 3 and not again.is_error  # the combination is asked about, in full
+    assert "CH1 up to 30 V and up to 3 A" in asked[2]
+
+
+@BOTH
+def test_a_second_approval_on_top_of_a_first_still_counts(fake, version):
+    assert not call(version, User(True), "spd_set", channel=1, volts=30, amps=0.1)[0]
+    assert not call(version, User(True), "spd_set", channel=1, volts=3, amps=3)[0]
+    assert srv._overrides == {"ch1_volts": 30.0, "ch1_amps": 3.0} and fake.sp[1] == [3.0, 3.0]
+
+
+# ---- review F3: time asleep counts --------------------------------------------------
+
+@pytest.mark.parametrize("clock", ["time", "monotonic"])
+def test_either_clock_makes_a_yes_late_on_the_older_protocol(fake, monkeypatch, clock):
+    user = User(True)
+    user.meanwhile = later(monkeypatch, 8 * 3600, clocks=(clock,))
+    is_error, text = call(OLD, user, "spd_set", channel=1, volts=12)
+    assert is_error and "more than 60 minutes after the question" in text, text
+    assert not writes(fake) and not srv._overrides
+
+
+# ---- review F6a, F8 ------------------------------------------------------------------
+
+def test_a_parallel_prompt_names_the_protection_that_guards(fake, monkeypatch):
+    monkeypatch.setenv("SPD3303X_CH2_MAX_OCP", "1")
+    fake.track, fake.ocp[1], fake.out[1], fake.out[2] = 2, 0.5, True, True
+    fake.sp = {1: [3.0, 0.1], 2: [3.0, 0.1]}
+    asked = prompt(NEW, "spd_ocp", channel=1, amps=2.0)
+    assert "Allowing it opens: CH1 over-current protection up to 2 A." in asked
+
+
+def test_measure_in_parallel_mode_says_the_cc_flag_means_nothing(fake):
+    fake.track, fake.out[1], fake.out[2] = 2, True, True
+    assert "parallel mode" in srv.spd_measure(1)["note"]
+    fake.track = 0
+    assert "note" not in srv.spd_measure(1)

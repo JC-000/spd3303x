@@ -145,11 +145,18 @@ def _cancelled() -> ToolError:
                      "was approved or run for it. Make the request again if it is still wanted.")
 
 
-def _grant(raises: dict, tracking: str | None, epoch: int) -> None:
+def _in_force(tracking: str | None) -> dict:
+    """The approvals that would stay beside a new one worked out in `tracking`."""
+    return dict(_overrides) if tracking == _overrides_mode else {}
+
+
+def _grant(raises: dict, tracking: str | None, epoch: int, in_force: dict) -> None:
     """Add an approval, worked out in tracking mode `tracking`. Approvals from
     another mode are dropped first: in series mode a CH1 voltage approval
     means twice that across the output, in independent mode it does not.
-    Refused if spd_all_off has run since the question (`epoch`).
+    Refused if spd_all_off has run since the question (`epoch`), or if more
+    has been approved since than `in_force`, which the question counted: the
+    two together would open more than either question said.
     Called in a worker thread: it waits for _lock."""
     global _overrides_mode
     with _lock:
@@ -157,6 +164,10 @@ def _grant(raises: dict, tracking: str | None, epoch: int) -> None:
             raise _cancelled()
         if tracking != _overrides_mode:
             _clear_overrides()
+        elif any(value > in_force.get(key, 0) for key, value in _overrides.items()):
+            raise ToolError("another approval was given while this prompt was open, so together they would "
+                            "allow more than the prompt said: nothing was approved or run for this request, "
+                            f"and {_unchanged()}. Make the request again.")
         _overrides_mode = tracking
         _merge(_overrides, raises)
 
@@ -338,35 +349,41 @@ def _state_line(e: LimitError, channel: int, live: bool) -> str:
     return " ".join(lines)
 
 
-def _opens(e: LimitError) -> str:
+def _opens(e: LimitError, in_force: dict | None = None) -> str:
     """Everything that will be allowed once `e.raises` is approved, with the
     approvals that stay in force: the limits are per quantity, so any
-    combination of them passes. Worked out the way _grant will."""
-    approved = dict(_overrides) if e.tracking == _overrides_mode else {}
+    combination of them passes. Worked out the way _grant will. In series and
+    parallel mode the channels make one output, so a raised setpoint limit
+    states both of them and the total."""
+    approved = _in_force(e.tracking) if in_force is None else dict(in_force)
     _merge(approved, e.raises)
     after = Limits.from_env().raised(approved)
+    coupled = e.tracking in ("series", "parallel") and any(not key.endswith("_ocp") for key in e.raises)
     items = [f"CH{c} up to {after.volts(c):g} V and up to {after.amps(c):g} A"
-             for c in (1, 2) if f"ch{c}_volts" in e.raises or f"ch{c}_amps" in e.raises]
-    if "series_total" in e.raises:
+             for c in (1, 2) if coupled or f"ch{c}_volts" in e.raises or f"ch{c}_amps" in e.raises]
+    if coupled and e.tracking == "series":
         items.append(f"the series output (CH1- to CH2+) up to {after.series_volts():g} V")
-    if "parallel_total" in e.raises:
+    if coupled and e.tracking == "parallel":
         items.append(f"the combined parallel current up to {after.parallel_amps():g} A")
     combined = ", in any combination" if items else ""
-    for c in (1, 2):
-        if f"ch{c}_ocp" in e.raises and (ocp := after.ocp(c)) is not None:
+    ocps = {c: after.ocp(c) for c in (1, 2) if f"ch{c}_ocp" in e.raises}
+    if ocps and e.tracking == "parallel":  # CH1's setting guards the output, CH2's is ignored
+        ocps = {1: after.parallel_ocp()}
+    for c, ocp in ocps.items():
+        if ocp is not None:
             level = "off (it never trips)" if ocp >= OCP_OFF_AMPS else f"up to {ocp:g} A"
             items.append(f"CH{c} over-current protection {level}")
     return f"Allowing it opens: {', '.join(items)}{combined}."
 
 
-def _question(request: str, e: LimitError, lasting: bool, channel: int, live: bool) -> str:
+def _question(request: str, e: LimitError, lasting: bool, channel: int, live: bool, in_force: dict) -> str:
     cap = Limits.from_env()
     if channel == 3:
         how_long = "This allows this one switch-on of CH3: switching it on again will ask again."
     elif not lasting:
         how_long = "This only stores it: starting the program will ask again."
     else:
-        how_long = (f"{_opens(e)} The approval lasts until the outputs have been switched on and are "
+        how_long = (f"{_opens(e, in_force)} The approval lasts until the outputs have been switched on and are "
                     "all off again.")
     need = "".join(f", CH{c} OCP at or below {v:g} A" for c, v in ((1, cap.ch1_ocp), (2, cap.ch2_ocp))
                    if v is not None)
@@ -390,8 +407,8 @@ def _unchanged() -> str:
 
 
 def _settings_in_the_way(raises: dict) -> str:
-    """The SPD3303X_* settings that would have to be raised for `raises`, each
-    with the value this request needs it to be at least."""
+    """The SPD3303X_* settings that would have to be raised for `raises`; a
+    volts or amps limit with the value this request needs it to be at least."""
     cap = Limits.from_env()
     needed: dict[str, float | None] = {}  # ordered, without repeats; None: an on/off setting
 
@@ -444,10 +461,11 @@ def _could_not_ask(why: str, raises: dict, error: object) -> ToolError:
         "Claude must not run these commands or change the cap by any other route.")
 
 
-async def _allow(raises: dict, tracking: str | None, lasting: bool, once: dict, epoch: int) -> None:
+async def _allow(raises: dict, tracking: str | None, lasting: bool, once: dict, epoch: int,
+                 in_force: dict) -> None:
     """Apply an approval: for as long as approvals last, or for this call only."""
     if lasting:
-        await anyio.to_thread.run_sync(_grant, raises, tracking, epoch)  # not on the event loop
+        await anyio.to_thread.run_sync(_grant, raises, tracking, epoch, in_force)  # not on the event loop
         return
     if epoch != _epoch:  # _run checks again under _lock
         raise _cancelled()
@@ -533,7 +551,7 @@ async def _with_approval(ctx: Context, request: str, action: Callable[[SPD3303X]
     if by_result and (ctx.request_state is not None or ctx.input_responses is not None):
         record = _read_answer(ctx)
         once, asked, epoch = record["once"], record["asks"], record["epoch"]
-        await _allow(record["raises"], record["tracking"], lasting, once, epoch)
+        await _allow(record["raises"], record["tracking"], lasting, once, epoch, record["in_force"])
     while True:
         try:
             return await anyio.to_thread.run_sync(_run, action, once, epoch)
@@ -542,13 +560,15 @@ async def _with_approval(ctx: Context, request: str, action: Callable[[SPD3303X]
                 raise ToolError(f"{e}: still above the cap after {MAX_ASKS} approvals, so it is refused and "
                                 f"{_unchanged()}") from e
             epoch = e.epoch
-            message = _question(request, e, lasting, channel, live)
+            in_force = _in_force(e.tracking)  # what the question counts
+            message = _question(request, e, lasting, channel, live, in_force)
             asked += 1
             if by_result:
                 return _ask_by_result(ctx, message, {"why": str(e), "raises": e.raises,
                                                      "tracking": e.tracking, "once": once, "asks": asked,
-                                                     "epoch": epoch})
-            asked_at = time.monotonic()
+                                                     "epoch": epoch, "in_force": in_force})
+            # both clocks: monotonic stops while a Mac sleeps, the wall clock can be set back
+            asked_at, asked_wall = time.monotonic(), time.time()
             try:
                 answer = await ctx.elicit(message, Approval)
             except ValueError as err:  # the SDK: an answer came, but not one it can read
@@ -559,11 +579,12 @@ async def _with_approval(ctx: Context, request: str, action: Callable[[SPD3303X]
                 answered()
             if answer.action != "accept" or not answer.data.allow:
                 raise _not_approved(str(e))
-            if time.monotonic() - asked_at > APPROVAL_TTL_S:  # 2026-07-28: the sealed state expires
+            # (on 2026-07-28 the sealed state expires instead)
+            if max(time.monotonic() - asked_at, time.time() - asked_wall) > APPROVAL_TTL_S:
                 raise ToolError(f"{e}: above this project's cap. The answer to the approval prompt came more "
                                 f"than {APPROVAL_TTL_S // 60} minutes after the question, so it does not "
                                 f"count, and {_unchanged()}. Make the request again to be asked again.")
-            await _allow(e.raises, e.tracking, lasting, once, epoch)
+            await _allow(e.raises, e.tracking, lasting, once, epoch, in_force)
 
 
 async def _explain_rejected_state(ctx, call_next):
@@ -648,10 +669,15 @@ def spd_status() -> dict:
 
 def _output_state(psu: SPD3303X, channel: int) -> dict:
     try:
-        cs = psu.status().channel(channel)
+        st = psu.status()
+        cs = st.channel(channel)
     except Exception:  # the readings are still good
         return {"output": None, "mode": None}
-    return {"output": cs.output, "mode": cs.mode if cs.output else None}
+    state = {"output": cs.output, "mode": cs.mode if cs.output else None}
+    if cs.output and st.tracking == "parallel":
+        state["note"] = ("parallel mode: the CV/CC flag is not reliable here (CH2's reads CC whenever it is on, "
+                         "and CH1's can read CC below its limit)")
+    return state
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -664,7 +690,8 @@ def spd_measure(channel: Channel, count: Count = 1, interval_s: Interval = 0.0,
     include_readings adds each timestamped reading. Current readings have 1 mA
     resolution and are approximate at a few mA. 'output' says whether the
     channel was on at the last reading and 'mode' CV or CC (null when off);
-    both are null if the status could not be read."""
+    both are null if the status could not be read. In parallel mode the CV/CC
+    flag is not reliable, and a note says so."""
     if not 1 <= count <= 600:
         raise ToolError("count must be 1-600")
     if not 0 <= interval_s <= 60 or count * interval_s > 300:
