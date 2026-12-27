@@ -26,9 +26,14 @@ def _positive_int(s: str) -> int:
 
 
 def _interval(s: str) -> float:
-    x = float(s)
+    try:
+        x = float(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a number of seconds") from None
     if not (math.isfinite(x) and x >= 0):
         raise argparse.ArgumentTypeError("must be 0 or more")
+    if x > 1_000_000:  # time.sleep overflows on huge values
+        raise argparse.ArgumentTypeError("must be at most 1000000")
     return x
 
 
@@ -172,7 +177,10 @@ def main(argv: list[str] | None = None) -> int:
     powering = args.cmd in ("ramp", "on") or (args.cmd == "timer" and args.timer_cmd == "on")
     try:
         if args.cmd == "devices":
-            devs = list_usb()
+            try:
+                devs = list_usb()
+            except Exception as e:  # a missing libusb backend, a USB error while listing
+                raise TransportError(f"cannot list USB devices: {e}") from e
             if not devs:
                 print("no Siglent SPD3000-series supply on USB")
             for d in devs:
@@ -194,8 +202,13 @@ def main(argv: list[str] | None = None) -> int:
             for start in range(0, args.count, batch):
                 if start:
                     time.sleep(args.interval or _MEASURE_PAUSE_S)
-                with connect(args.host, args.serial) as psu:
-                    readings.extend(psu.measure(args.channel) for _ in range(min(batch, args.count - start)))
+                try:
+                    with connect(args.host, args.serial) as psu:
+                        readings.extend(psu.measure(args.channel) for _ in range(min(batch, args.count - start)))
+                except (SupplyError, TransportError):
+                    if readings:  # show what was read before the error
+                        _print(summarize(readings))
+                    raise
             _print(summarize(readings))
             return 0
         # Switching off never depends on the limit settings.
@@ -293,8 +306,9 @@ def main(argv: list[str] | None = None) -> int:
         if not powering:
             raise
         with contextlib.suppress(OSError):  # the terminal may be gone
-            print('interrupted: the output was sent OFF if it had been switched on; check with '
-                  '"spd3303x status"', file=sys.stderr)
+            # The driver does not say whether OFF was sent or got through: claim nothing.
+            print('interrupted: the output may still be ON; check with "spd3303x status" or the front '
+                  f'panel, and switch off with "spd3303x off {args.channel}"', file=sys.stderr)
         return 130
     return 0
 
@@ -306,7 +320,7 @@ def mcp_main() -> int | None:
         from .mcp_server import main as serve
     except ImportError as e:
         print(f"error: cannot import {e.name or e}: the MCP server needs the package's `mcp` extra "
-              "(see the install section of the README)", file=sys.stderr)
+              f"(see the install section of the README) ({e})", file=sys.stderr)
         return 1
     return serve()
 

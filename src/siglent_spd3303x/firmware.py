@@ -88,6 +88,8 @@ def fetch_page(timeout: float = 20.0) -> str:
                     raise FirmwareCheckError(f"{FIRMWARE_PAGE} is larger than {MAX_PAGE_BYTES} bytes")
                 if time.monotonic() > deadline:
                     raise FirmwareCheckError(f"could not read {FIRMWARE_PAGE}: not done after {timeout:g} s")
+            if time.monotonic() > deadline:  # the last read can be slow too (chunk trailers)
+                raise FirmwareCheckError(f"could not read {FIRMWARE_PAGE}: not done after {timeout:g} s")
             if r.length:  # read1 does not report a body that ends early
                 raise FirmwareCheckError(f"could not read {FIRMWARE_PAGE}: the page was cut short")
             return page.decode("utf-8", "replace")
@@ -98,7 +100,10 @@ def fetch_page(timeout: float = 20.0) -> str:
 def compare(model: str, firmware_field: str, html: str) -> dict:
     """Compare the firmware field from *IDN? with the releases listed in html."""
     installed, hardware = split_firmware(firmware_field)
-    releases = parse_listing(html, model)
+    try:
+        releases = parse_listing(html, model)
+    except ValueError:  # a version number too long for int()
+        raise FirmwareCheckError(f"cannot read a firmware version on {FIRMWARE_PAGE}") from None
     if not releases:
         raise FirmwareCheckError(
             f"no {model} firmware found on {FIRMWARE_PAGE}; Siglent may have changed the page")

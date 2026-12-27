@@ -310,7 +310,7 @@ def test_a_signal_during_a_ramp_switches_off(cl, clock, handlers, capsys, first,
     cl.write = signalling_write
     assert cli.main(RAMP) == 130
     assert raised and not cl.out[1] and "OUTP CH1,OFF" in cl.sent
-    assert "interrupted: the output was sent OFF" in capsys.readouterr().err
+    assert "interrupted: the output may still be ON" in capsys.readouterr().err
     assert {s: signal.getsignal(s) for s in SIGNALS} == handlers
 
 
@@ -503,3 +503,125 @@ def test_an_oversized_page_is_an_error(web):
     web(b"", [b"x" * 65536] * 40)
     with pytest.raises(firmware.FirmwareCheckError, match="larger than"):
         firmware.fetch_page(timeout=5)
+
+
+# ---- review fixes ----------------------------------------------------------
+
+
+def test_an_interrupt_that_sends_no_off_does_not_claim_it(cl, handlers, capsys):
+    cl.out[1] = True  # already on, and interrupted before anything is written
+    write = cl.write
+
+    def signalling_write(line):
+        write(line)
+        if line == "SYST:STAT?":
+            assert signal.getsignal(signal.SIGTERM) != handlers[signal.SIGTERM]
+            signal.raise_signal(signal.SIGTERM)
+
+    cl.write = signalling_write
+    assert cli.main(["on", "1"]) == 130
+    assert cl.out[1] and "OUTP CH1,OFF" not in cl.sent
+    err = capsys.readouterr().err
+    assert "may still be ON" in err and "spd3303x off 1" in err and "was sent OFF" not in err
+
+
+def test_ctrl_c_in_another_command_is_not_caught(cl):
+    def interrupt(line):
+        raise KeyboardInterrupt
+
+    cl.write = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(["status"])
+
+
+@pytest.mark.parametrize("error", [ValueError("The device has no langid"), NotImplementedError("no langid")])
+def test_a_lone_unreadable_supply_reports_why(usbdev, error):
+    usbdev[0]._serial = error
+    # list_usb() itself does not catch NotImplementedError
+    with pytest.raises(T.TransportError, match="no langid") as e:
+        T.UsbTransport(lock_timeout=0.1)
+    assert "disappeared" not in str(e.value)
+
+
+def test_a_usb_reply_one_byte_short_is_an_error(usbdev):
+    t = T.UsbTransport(lock_timeout=0.1)
+    usbdev[0].reply = lambda tag, payload: struct.pack("<BBBxIBxxx", 2, tag, 255 ^ tag, len(payload) + 1, 1) + payload
+    with pytest.raises(T.TransportError, match=r"truncated USBTMC reply \(4 of 5 bytes\)"):
+        t.query("X?")
+    t.close()
+
+
+def test_a_stale_line_does_not_restart_the_wait_for_the_check():
+    server = socket.create_server(("127.0.0.1", 0))
+    held = []
+
+    def run():
+        conn, _ = server.accept()
+        held.append(conn)
+        conn.recv(64)
+        time.sleep(0.8)
+        conn.sendall(b"5.0\n")
+
+    threading.Thread(target=run, daemon=True).start()
+    t = T.TcpTransport("127.0.0.1", server.getsockname()[1], timeout=1, lock_timeout=1)
+    try:
+        start = time.monotonic()
+        with pytest.raises(T.Unreachable):
+            t._connect(attempts=1, timeout=1)
+        assert time.monotonic() - start < 1.5
+    finally:
+        t.close()
+        server.close()
+        for conn in held:
+            conn.close()
+
+
+def test_devices_without_a_usb_backend_is_an_error_line(monkeypatch, capsys):
+    def broken():
+        raise ValueError("No backend available")
+
+    monkeypatch.setattr(cli, "list_usb", broken)
+    assert cli.main(["devices"]) == 1
+    assert capsys.readouterr().err == "error: cannot list USB devices: No backend available\n"
+
+
+def test_a_measure_that_loses_the_supply_prints_what_it_read(cl, clock, monkeypatch, capsys):  # noqa: F811
+    monkeypatch.setattr(cli, "time", clock)
+    monkeypatch.setattr(SPD3303X, "measure", lambda self, ch: Reading(0.0, 1.0, 0.0, 0.0))
+    connect = cli.connect
+
+    def once(*args, **kwargs):
+        if cl.opened:
+            raise T.TransportError("the supply is in use by another process")
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "connect", once)
+    assert cli.main(["measure", "1", "-n", "250"]) == 1
+    out, err = capsys.readouterr()
+    assert '"count": 100' in out and "in use by another process" in err
+
+
+@pytest.mark.parametrize("interval,message", [("1e12", "must be at most"), ("x", "must be a number")])
+def test_an_unusable_interval_is_a_usage_error(cl, capsys, interval, message):
+    with pytest.raises(SystemExit) as e:
+        cli.main(["measure", "1", "-n", "2", "-i", interval])
+    assert e.value.code == 2 and cl.opened == []
+    assert message in capsys.readouterr().err
+
+
+def test_mcp_main_gives_the_reason(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "siglent_spd3303x.mcp_server", types.ModuleType("empty"))
+    assert cli.mcp_main() == 1
+    assert "cannot import name 'main'" in capsys.readouterr().err
+
+
+def test_slow_chunk_trailers_count_against_the_deadline(web):
+    web(CHUNKED, [b"5\r\nhello\r\n0\r\n", *[b"X: y\r\n"] * 8, b"\r\n"], pause=0.1)
+    with pytest.raises(firmware.FirmwareCheckError, match="not done after"):
+        firmware.fetch_page(timeout=0.5)
+
+
+def test_an_overlong_version_is_an_error():
+    page = f'<strong>SPD3303X Firmware_V1.{"9" * 5000}</strong> <a href="https://example.test/f">x</a>'
+    with pytest.raises(firmware.FirmwareCheckError, match="cannot read a firmware version"):
+        firmware.compare("SPD3303X", "1.0 V6.3", page)

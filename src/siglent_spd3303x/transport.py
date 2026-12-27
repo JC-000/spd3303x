@@ -175,6 +175,8 @@ class UsbTransport(Transport):
             try:
                 return _clean(d.serial_number) == self.serial
             except (ValueError, NotImplementedError, usb.core.USBError):
+                if not self.serial:
+                    raise  # the only supply listed: report why it cannot be read
                 return False  # another supply whose serial number cannot be read
 
         try:
