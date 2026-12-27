@@ -386,43 +386,76 @@ class SPD3303X:
 
     def _off_and_confirm(self, ch: int, coupled: bool = False, timer: bool = False) -> tuple[str, str]:
         """Switch CH1/CH2 off on a clean-up path and say what is known: ("off" |
-        "unconfirmed" | "on", text). Only "off" was read back as off. `coupled`
-        checks both channels, `timer` stops the channel's timer too. Never
-        raises an Exception."""
-        chans = (1, 2) if coupled else (ch,)
+        "unconfirmed" | "on", text). Only "off" was read back as off. Both
+        channels are checked when `coupled`, or when a status read here shows
+        series, parallel or an unknown mode. `timer` stops the channel's timer
+        too. Never raises an Exception.
+
+        Time: an `Unreachable` ends the call at once, so a dead LAN costs one
+        failed connection (15.3 s; 27.3 s at most). Lost replies are waited out:
+        about 36 s at most (57 s with `timer`), and only a LAN link that keeps
+        failing and recovering can stretch that (to about 200 s, 330 s)."""
+        acked = off = gone = False
+        sends = 0  # rounds of OFF that were sent in full
+        reading: list[str] = []  # what read on, at the last status that showed something on
+
+        def write(cmd: str) -> bool:  # two attempts, one if the supply is unreachable
+            for _ in range(2):
+                try:
+                    self.write(cmd)
+                    return True
+                except Unreachable:
+                    raise
+                except Exception:
+                    pass
+            return False
 
         def send() -> bool:
-            stopped = not timer or self._try_write(f"TIME CH{ch},OFF", attempts=2)
-            return self._try_write(f"OUTP CH{ch},OFF", attempts=2) and stopped
+            stopped = not timer or write(f"TIME CH{ch},OFF")
+            return write(f"OUTP CH{ch},OFF") and stopped
 
-        def read_back() -> str:
+        def read_back() -> bool:  # True: read back as off
             deadline = time.monotonic() + self.confirm_s
-            state = "unconfirmed"
             while True:
                 try:
                     st = self.status()
-                    if st.tracking in _TRACK_CODE:
-                        if not (any(st.channel(c).output for c in chans) or (timer and st.channel(ch).timer)):
-                            return "off"
-                        state = "on"
+                    chans = (1, 2) if coupled or st.tracking != "independent" else (ch,)
+                    on = [f"CH{c}" for c in chans if st.channel(c).output]
+                    if timer and st.channel(ch).timer:
+                        on.append(f"CH{ch}'s timer")
+                    if on:
+                        reading[:] = on
+                    elif st.tracking in _TRACK_CODE:
+                        return True
+                except Unreachable:
+                    raise
                 except Exception:
                     pass  # no trustworthy status from this read
                 if time.monotonic() > deadline:
-                    return state
+                    return False
                 time.sleep(0.1)
 
-        acked = send()
-        state = read_back()
-        if state == "on":
-            acked = send() or acked
-            state = "off" if read_back() == "off" else "on"  # a failed read does not undo "on"
-        if state == "off":
-            return state, f"CH{ch} has been switched off (confirmed)"
-        if state == "on":
-            return state, f"CH{ch} STILL READS ON after OFF was sent twice: switch it off at the front panel"
+        try:
+            for _ in range(2):  # OFF again only if it read on
+                acked = send() or acked
+                sends += 1
+                off = read_back()
+                if off or not reading:
+                    break
+        except Unreachable:
+            gone = True
+        lost = "; the supply could not be reached" if gone else ""
+        if off:
+            return "off", f"CH{ch} has been switched off (confirmed)"
+        if reading:  # a failed read does not undo "on"
+            what = " and ".join(f"{name} STILL READS ON" for name in reading)
+            return "on", (f"{what} after OFF was sent {'twice' if sends == 2 else 'once'}: switch "
+                          f"{'it' if len(reading) == 1 else 'them'} off at the front panel{lost}")
+        if gone and not sends:
+            lost += ", so OFF may not have got there"
         sent = (f"OFF was acknowledged for CH{ch}, but" if acked
                 else f"OFF was sent to CH{ch} but not acknowledged, and")
-        return state, f"{sent} its state could not be read back: check the front panel"
+        return "unconfirmed", f"{sent} its state could not be read back: check the front panel{lost}"
 
     def _float(self, cmd: str) -> float:
         reply = self.query(cmd)

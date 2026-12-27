@@ -372,3 +372,112 @@ def test_recall_warnings_parallel_uses_ch2_requirement_for_ch1():
     fake.track = 2
     [w] = warnings(fake, ch2_ocp=0.5)
     assert w.startswith("CH1 over-current protection is 3.5 A")
+
+
+# ---- K2 amended after R-W0: coupling from the status, Unreachable -----------
+
+def reads_on(*names):
+    what = " and ".join(f"{n} STILL READS ON" for n in names)
+    them = "it" if len(names) == 1 else "them"
+    return f"{what} after OFF was sent twice: switch {them} off at the front panel"
+
+
+@pytest.mark.parametrize("track", [1, 2])  # series, parallel
+def test_off_coupled_status_checks_both_channels_unasked(clock, track):
+    fake = Stubborn(stuck={2})
+    fake.track = track
+    assert psu(fake)._off_and_confirm(1) == ("on", reads_on("CH2"))
+
+
+def test_off_independent_leaves_the_other_channel_alone():
+    fake = Stubborn(stuck={2})
+    assert psu(fake)._off_and_confirm(1)[0] == "off" and fake.out[2]
+
+
+def test_off_names_everything_that_reads_on(clock):
+    fake = Stubborn(stuck={1, 2})
+    fake.track = 1
+    assert psu(fake)._off_and_confirm(1) == ("on", reads_on("CH1", "CH2"))
+
+
+def test_off_names_the_timer_alone(clock):
+    class TimerStays(Stubborn):
+        def write(self, line):
+            super().write(line)
+            self.timer[1] = True
+
+    assert psu(TimerStays())._off_and_confirm(1, timer=True) == ("on", reads_on("CH1's timer"))
+
+
+def test_off_unknown_mode_checks_both_channels(clock):
+    # 0x20: tracking bits 00 (unknown), CH2 on; 0x0: nothing on, still no "off"
+    fake = Stubborn(replies={"SYST:STAT?": "0x20"})
+    assert psu(fake)._off_and_confirm(1) == ("on", reads_on("CH2"))
+    fake = Stubborn(replies={"SYST:STAT?": "0x0"})
+    assert psu(fake)._off_and_confirm(1)[0] == "unconfirmed"
+
+
+class GoesAway(Stubborn):
+    """The LAN is gone from the `k`th command or query on."""
+
+    def __init__(self, k):
+        super().__init__()
+        self.k, self.tried = k, []
+
+    def write(self, line):
+        self.tried.append(line)
+        if len(self.tried) >= self.k:
+            raise Unreachable("cannot connect to x")
+        super().write(line)
+
+
+@pytest.mark.parametrize("timer", [False, True])
+def test_off_unreachable_makes_one_attempt(clock, timer):
+    fake = GoesAway(1)
+    state, text = psu(fake)._off_and_confirm(1, timer=timer)
+    assert fake.tried == ["TIME CH1,OFF" if timer else "OUTP CH1,OFF"]
+    assert state == "unconfirmed"
+    assert text == ("OFF was sent to CH1 but not acknowledged, and its state could not be read back: "
+                    "check the front panel; the supply could not be reached, so OFF may not have got there")
+
+
+@pytest.mark.parametrize("ignored", [False, True])
+def test_off_stops_at_the_first_unreachable(clock, ignored):
+    """The link goes at command k, for every k: nothing is tried after it, and
+    a status that read on is not forgotten."""
+    k, served_all = 0, False
+    while not served_all:
+        k += 1
+        fake = GoesAway(k)
+        fake.stuck = {1} if ignored else set()  # CH1 stays on whatever is sent
+        state, text = psu(fake)._off_and_confirm(1, timer=True)
+        served_all = len(fake.tried) < k
+        assert len(fake.tried) <= k, k
+        assert ("could not be reached" in text) == (not served_all), k
+        read_status = "SYST:STAT?" in fake.tried[:k - 1]
+        if ignored:
+            assert state == ("on" if read_status else "unconfirmed"), k
+        else:
+            assert state == ("off" if read_status else "unconfirmed"), k
+        assert ("has been switched off" in text) == (state == "off"), k
+    assert k > 5
+
+
+def test_off_on_then_unreachable_says_off_went_once(clock):
+    class GoneForTheResend(Stubborn):
+        def write(self, line):
+            if line == "OUTP CH1,OFF" and "SYST:STAT?" in self.sent:
+                raise Unreachable("cannot connect to x")
+            super().write(line)
+
+    fake = GoneForTheResend()
+    fake.ignore_output = True
+    assert psu(fake)._off_and_confirm(1) == (
+        "on", "CH1 STILL READS ON after OFF was sent once: switch it off at the front panel; "
+              "the supply could not be reached")
+
+
+def test_off_lost_reply_still_tries_twice():
+    fake = Stubborn(silent={"*OPC?"})
+    assert psu(fake)._off_and_confirm(1)[0] == "off"
+    assert outp(fake) == ["OUTP CH1,OFF"] * 2
