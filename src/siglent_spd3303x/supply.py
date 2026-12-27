@@ -1222,7 +1222,8 @@ class SPD3303X:
     def timer(self, ch: int, on: bool) -> dict:
         """Start or stop a channel's timer program. Starting it switches the
         output on by itself, so every step is checked against the limits first.
-        Stopping it switches the output off. Independent mode only."""
+        Stopping it switches the output off: TIME and OUTP OFF, sent again once
+        if the status still reads on. Independent mode only."""
         _channel(ch)
         try:
             st = self.status()
@@ -1269,40 +1270,41 @@ class SPD3303X:
                 raise
             raise Final(f"{reason}; {text}") from cause
 
-        acked = False  # of TIME CH<ch>,OFF
+        if not on:
+            try:
+                state, text = self._off_and_confirm(ch, st.tracking != "independent", timer=True)
+            except BaseException:  # it raises no Exception
+                interrupted()
+                raise
+            if state != "off":
+                raise SupplyError(f"stopping CH{ch}'s timer: {text}")
+            try:
+                status = self.status().to_dict()
+            except Exception:
+                status = None  # the output and timer were already read back as off
+            return {"channel": f"CH{ch}", "timer": False, "output": False, "status": status,
+                    "note": text}
         try:
-            if on:
-                self.write(f"TIME CH{ch},ON")
-            else:
-                acked = self._try_write(f"TIME CH{ch},OFF", attempts=2)
+            self.write(f"TIME CH{ch},ON")
             deadline = time.monotonic() + self.confirm_s
             while True:
                 st = self.status()
                 cs = st.channel(ch)
-                if (cs.timer and cs.output) if on else not (cs.timer or cs.output):
+                if cs.timer and cs.output:
                     break
                 if time.monotonic() > deadline:
-                    if on:
-                        stop(f"CH{ch}'s timer did not start (status {st.to_dict()})")
-                    raise Final(f"CH{ch}'s timer or output still reads on after stopping it "
-                                f"(status {st.to_dict()}): check the front panel")
+                    stop(f"CH{ch}'s timer did not start (status {st.to_dict()})")
                 time.sleep(0.1)
-            if on:
-                self._check_timer_steps(ch)  # the front panel may have changed a step since the check
+            self._check_timer_steps(ch)  # the front panel may have changed a step since the check
         except Final:
             raise
         except Exception as e:
-            if on:
-                stop(str(e) if isinstance(e, SupplyError)
-                     else f"starting CH{ch}'s timer could not be confirmed ({e})", e)
-            sent = "acknowledged" if acked else "sent but not acknowledged"
-            raise SupplyError(f"stopping CH{ch}'s timer could not be confirmed ({e}); TIME CH{ch},OFF was "
-                              f"{sent}: check the front panel") from e
+            stop(str(e) if isinstance(e, SupplyError)
+                 else f"starting CH{ch}'s timer could not be confirmed ({e})", e)
         except BaseException:
-            if on:
-                interrupted()
+            interrupted()
             raise
-        return {"channel": f"CH{ch}", "timer": on, "output": st.channel(ch).output,
+        return {"channel": f"CH{ch}", "timer": True, "output": st.channel(ch).output,
                 **({"steps": steps} if steps else {}), "status": st.to_dict()}
 
     # ---- front panel ------------------------------------------------------

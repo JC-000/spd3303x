@@ -19,7 +19,7 @@
 ## A4
 - target: docs/safety.md, "Timer programs" (stopping a timer)
 - no longer true: nothing; this is an addition.
-- now true: Stopping a timer sends OFF even if the status cannot be read first; it succeeds only if the output then reads back as off, with a warning that the first read failed. An unconfirmed stop says whether TIME CHn,OFF was acknowledged.
+- now true: Stopping a timer sends TIME CHn,OFF and OUTP CHn,OFF and confirms from the status that the timer and output are off (both outputs in series or parallel); if they still read on, both commands are sent once more. It succeeds only if they read back as off; the result's `note` says so, and `status` is null if the status could not be read again afterwards. It also sends OFF if the status cannot be read first, with a warning that the first read failed. An unconfirmed stop says whether OFF was acknowledged or the output still reads on. The `spd_timer` text for switching off should not say only TIME OFF is sent.
 - not verified on hardware: all of it (simulated supply only).
 
 ## B16

@@ -394,7 +394,95 @@ def test_timer_off_status_lost_and_off_ignored_is_an_error(clock):
     assert fake.out[1] and fake.timer[1]
 
 
-@pytest.mark.parametrize("acked,words", [(True, "acknowledged"), (False, "sent but not acknowledged")])
+def ignore_once(fake, command):
+    """The supply acknowledges `command` the first time and does not carry it out."""
+    seen = []
+
+    def before(line):
+        if line == command and not seen:
+            seen.append(line)
+            return True
+
+    hook(fake, before=before)
+
+
+def test_timer_off_ignored_once_is_sent_again(clock):
+    fake = running_timer()
+    ignore_once(fake, "TIME CH1,OFF")
+    r = psu(fake).timer(1, False)
+    assert not fake.out[1] and not fake.timer[1]
+    assert r["timer"] is False and r["output"] is False
+    assert r["note"] == "CH1 has been switched off (confirmed)"
+    assert r["status"]["ch1"]["output"] is False
+
+
+def test_timer_off_with_only_time_off_ignored_still_switches_the_output_off(clock):
+    fake = running_timer()
+    hook(fake, before=lambda line: line == "TIME CH1,OFF")
+    with pytest.raises(SupplyError, match="CH1's timer STILL READS ON"):
+        psu(fake).timer(1, False)
+    assert "OUTP CH1,OFF" in fake.sent and not fake.out[1]
+
+
+def test_timer_off_ignored_for_good_is_an_error_after_two_rounds(clock):
+    fake = running_timer()
+    hook(fake, before=lambda line: line in ("TIME CH1,OFF", "OUTP CH1,OFF"))
+    with pytest.raises(SupplyError, match="stopping CH1's timer: CH1 STILL READS ON"):
+        psu(fake).timer(1, False)
+    assert fake.sent.count("TIME CH1,OFF") == 2 and fake.sent.count("OUTP CH1,OFF") == 2
+
+
+def test_timer_off_in_series_checks_both_channels(clock):
+    fake = running_timer()
+    fake.track, fake.out[2] = 1, True
+
+    def stays_on(line):
+        if line == "OUTP CH1,OFF":
+            fake.out[2] = True
+
+    hook(fake, after=stays_on)
+    with pytest.raises(SupplyError, match="CH2 STILL READS ON"):
+        psu(fake).timer(1, False)
+
+
+def test_timer_off_confirmed_with_the_last_status_lost(clock):
+    fake = running_timer()
+    p = psu(fake)
+    real, calls = p.status, []
+
+    def status():
+        calls.append(1)
+        if len(calls) > 2:  # before the OFF, and the confirming read
+            raise NoReply("no reply")
+        return real()
+
+    p.status = status
+    r = p.timer(1, False)
+    assert r["status"] is None and r["output"] is False and "(confirmed)" in r["note"]
+
+
+def test_ctrl_c_while_a_timer_stop_is_confirmed_sends_off_again(clock):
+    fake = running_timer()
+    ignore_once(fake, "TIME CH1,OFF")
+    ignore_once(fake, "OUTP CH1,OFF")
+    p = psu(fake)
+    real, calls = p.status, []
+
+    def status():
+        calls.append(1)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return real()
+
+    p.status = status
+    with pytest.raises(KeyboardInterrupt):
+        p.timer(1, False)
+    assert not fake.out[1] and not fake.timer[1]
+
+
+@pytest.mark.parametrize("acked,words", [
+    (True, "OFF was acknowledged for CH1, but"),
+    (False, "OFF was sent to CH1 but not acknowledged, and")])
 def test_timer_off_unconfirmed_says_whether_acknowledged(clock, acked, words):
     fake = running_timer()
     p = psu(fake)
@@ -416,7 +504,7 @@ def test_timer_off_unconfirmed_says_whether_acknowledged(clock, acked, words):
             raise NoReply("no reply")
 
         p.write = unacked
-    with pytest.raises(SupplyError, match=rf"could not be confirmed \(no reply\); TIME CH1,OFF was {words}:"):
+    with pytest.raises(SupplyError, match=f"stopping CH1's timer: {words} its state could not be read back"):
         p.timer(1, False)
 
 
