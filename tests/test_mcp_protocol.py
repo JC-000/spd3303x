@@ -354,7 +354,8 @@ def test_arguments_cannot_carry_an_answer(fake):
             r = await c.session.call_tool(
                 "spd_set", {**SET, "input_responses": {"approval": {"action": "accept", "content": {"allow": True}}},
                             "request_state": "x"}, allow_input_required=True)
-            assert r.input_requests  # still a question
+            text = r.content[0].text
+            assert r.is_error and "input_responses" in text and "request_state" in text
     asyncio.run(go())
     assert unchanged(fake)
 

@@ -22,13 +22,16 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import signal
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import Callable, Literal
 
 import anyio
+import anyio.from_thread
 from mcp.server.elicitation import render_elicitation_schema
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -90,7 +93,8 @@ mcp = MCPServer(
         "A timer program (spd_timer_set, spd_timer) steps a channel through up to five "
         "voltage/current/duration steps and switches the output on by itself: treat "
         "starting it like switching the output on. Switching an output off only pauses its "
-        "timer, and switching it on again resumes the program; spd_all_off stops timers. "
+        "timer, and switching it on again resumes the program; spd_all_off stops timers, "
+        "and it also stops a running spd_ramp. "
         "When finished, or if "
         "anything looks wrong (unexpected CC, current near the limit, a reading that does "
         "not match), switch the outputs off with spd_all_off."
@@ -108,6 +112,9 @@ _live = False
 # Changed by spd_all_off. A question asked, or an answer to it not yet acted
 # on, is dead once this has moved. Compared under _lock.
 _epoch = 0
+# Set by SIGTERM/SIGINT: a running soft start stops, and nothing new starts.
+_stopping = threading.Event()
+STOP_WAIT_S = 5.0  # how long the exit waits for the call that holds the supply
 
 
 def _effective_limits() -> Limits:
@@ -221,11 +228,19 @@ class Approval(BaseModel):
     allow: bool = Field(strict=True, description="Allow going above this project's cap")
 
 
-def _run(action: Callable[[SPD3303X], dict], once: dict | None = None, epoch: int | None = None) -> dict:
-    """`epoch`: set once the request has asked the user something."""
+def _run(action: Callable[[SPD3303X], dict], once: dict | None = None, epoch: int | None = None,
+         cancellable: bool = True) -> dict:
+    """Run `action` on the supply, in a worker thread. `epoch`: _epoch when the
+    request was made, or when it last asked the user something. `cancellable`:
+    do not run the action if the request has been cancelled or the server is
+    shutting down; False for a switch-off, which still runs."""
     with supply(once=once) as psu:
         if epoch is not None and epoch != _epoch:  # under _lock: no gap before the action
             raise _cancelled()
+        if cancellable:
+            if _stopping.is_set():
+                raise ToolError("the server is shutting down: nothing was run for this request")
+            anyio.from_thread.check_cancelled()
         return action(psu)
 
 
@@ -396,7 +411,7 @@ async def _with_approval(ctx: Context, request: str, action: Callable[[SPD3303X]
     by_result = version is not None and is_version_at_least(version, _INPUT_REQUIRED_VERSION)
     once: dict = {}
     asked = 0
-    epoch = None  # _epoch when the last question was worked out
+    epoch = _epoch  # now; later, _epoch when the last question was worked out
     if by_result and (ctx.request_state is not None or ctx.input_responses is not None):
         record = _read_answer(ctx)
         once, asked, epoch = record["once"], record["asks"], record["epoch"]
@@ -441,7 +456,27 @@ async def _explain_rejected_state(ctx, call_next):
         return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
 
 
+async def _reject_unknown_arguments(ctx, call_next):
+    """The SDK drops an argument a tool does not have, so a misspelled
+    expect_volts or abort_amps would silently not apply. Refuse the call."""
+    if ctx.method == "tools/call":
+        params = ctx.params or {}
+        name, arguments = params.get("name"), params.get("arguments")
+        if isinstance(arguments, Mapping):
+            tool = next((t for t in await mcp.list_tools() if t.name == name), None)
+            if tool is not None:
+                valid = tool.input_schema.get("properties", {})
+                unknown = [a for a in arguments if a not in valid]
+                if unknown:
+                    text = (f"{name}: unknown argument(s) {', '.join(map(repr, unknown))}, so the call is refused "
+                            "and nothing was sent to the supply. Valid arguments: "
+                            f"{', '.join(valid) or 'none'}.")
+                    return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
+    return await call_next(ctx)
+
+
 mcp.middleware.insert(0, _explain_rejected_state)  # outside the SDK's request_state check
+mcp.middleware.insert(0, _reject_unknown_arguments)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -557,12 +592,14 @@ async def spd_output(channel: Literal[1, 2, 3], on: bool, ctx: Context,
     def action(psu: SPD3303X) -> dict:
         return psu.output(channel, on, expect_volts, expect_amps)
 
-    if not on:
-        return await anyio.to_thread.run_sync(_run, action)
+    if not on:  # a switch-off that has started still runs after a cancel
+        return await anyio.to_thread.run_sync(_run, action, None, None, False)
     return await _with_approval(ctx, f"switch CH{channel} on", action)
 
 
-# spd_all_off waits 90 s for the lock: a ramp must end well before that.
+# spd_all_off stops a running ramp through its check, so it does not wait for
+# the ramp's end. 60 s keeps one tool call from holding the supply longer than
+# a client is likely to wait.
 RAMP_MAX_S = 60
 
 
@@ -583,13 +620,24 @@ async def spd_ramp(channel: Literal[1, 2], volts: float, amps: float, seconds: f
     volts, amps, CV/CC). In series or parallel mode ramp CH1; `volts` and
     `amps` are per channel (series: the output gets twice `volts`). Refused
     while 'Over current protect!' is on the screen; stops if the supply falls
-    more than 10 s behind (it answers slowly)."""
+    more than 10 s behind (it answers slowly). Cancelling the call, a client
+    disconnect, a server shutdown or spd_all_off stops the ramp and switches
+    the output off; the reply is then an error."""
     if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and seconds > RAMP_MAX_S:
         raise ToolError(f"seconds must be at most {RAMP_MAX_S} here; split a longer ramp, or use the CLI")
 
     def action(psu: SPD3303X) -> dict:
+        started = _epoch  # under _lock
+
+        def check() -> None:
+            if _stopping.is_set():
+                raise SupplyError("the server is shutting down")
+            if _epoch != started:
+                raise SupplyError("spd_all_off was called")
+            anyio.from_thread.check_cancelled()
+
         return psu.ramp(channel, volts, amps, seconds, steps=steps, abort_amps=abort_amps,
-                        max_seconds=RAMP_MAX_S)
+                        max_seconds=RAMP_MAX_S, check=check)
 
     return await _with_approval(ctx, f"soft-start CH{channel} to {volts:g} V, {amps:g} A limit, over "
                                      f"{seconds:g} s", action)
@@ -600,7 +648,9 @@ def spd_all_off() -> dict:
     """Switch CH1, CH2 and CH3 off, stop any timer program (which would
     otherwise resume at the next switch-on), and confirm CH1 and CH2 read off.
     Ends any approvals above the cap, and cancels any approval prompt still
-    open: a later yes to it grants and runs nothing."""
+    open: a later yes to it grants and runs nothing. It stops a soft start that
+    is running in this server, within about a second, and cancels requests
+    still waiting for the supply."""
     _cancel_questions()  # at once, not after waiting for the supply
     ended = False
     try:
@@ -724,8 +774,8 @@ async def spd_timer(channel: Literal[1, 2], on: bool, ctx: Context) -> dict | In
     def action(psu: SPD3303X) -> dict:
         return psu.timer(channel, on)
 
-    if not on:
-        return await anyio.to_thread.run_sync(_run, action)
+    if not on:  # a switch-off that has started still runs after a cancel
+        return await anyio.to_thread.run_sync(_run, action, None, None, False)
     return await _with_approval(ctx, f"start CH{channel}'s timer program", action)
 
 
@@ -779,12 +829,30 @@ def spd_errors() -> dict:
         return {"errors": errors}
 
 
+def _stop(signum: int, frame: object) -> None:
+    """SIGTERM/SIGINT. Runs on the event-loop thread, so it must not block: a
+    thread waits for the call that holds the supply (a soft start sees
+    _stopping and switches its output off) and then ends the process. Nothing is
+    switched off here: an output that was on before stays on."""
+    if _stopping.is_set():
+        return
+    _stopping.set()
+
+    def leave() -> None:
+        _lock.acquire(timeout=STOP_WAIT_S)
+        os._exit(128 + signum)
+
+    threading.Thread(target=leave, daemon=True).start()
+
+
 def main() -> None:
     try:
         Limits.from_env()  # refuse to start with a malformed or misspelled setting
     except SupplyError as e:
         print(f"spd3303x-mcp: {e}", file=sys.stderr)
         sys.exit(2)
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, _stop)
     mcp.run("stdio")
 
 
