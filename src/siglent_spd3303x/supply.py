@@ -511,15 +511,25 @@ class SPD3303X:
         """Everything readable in one call: status, setpoints, live readings."""
         st = self.status()
         errors: list[str] = []
+        silent, stopped = 0, None  # unanswered reads in a row; why reading stopped
 
         def read(name: str, fn: Callable):
+            nonlocal silent, stopped
+            if stopped:  # each further read would wait out the reply timeout
+                errors.append(f"{name}: not read ({stopped})")
+                return None
             try:
-                return fn()
-            except Unreachable:
-                raise  # every further field would wait out the same dead link
+                value = fn()
             except Exception as e:
                 errors.append(f"{name}: {e}")
+                silent = silent + 1 if isinstance(e, NoReply) else 0
+                if isinstance(e, Unreachable):
+                    stopped = "the supply could not be reached"
+                elif silent == 2:
+                    stopped = "two reads in a row went unanswered"
                 return None
+            silent = 0
+            return value
 
         def number(ch: int, field_name: str, cmd: str) -> float | None:
             return read(f"CH{ch} {field_name}", lambda: self._float(cmd))
@@ -941,8 +951,10 @@ class SPD3303X:
                     [self.timer_steps(c) for c in (1, 2)])
 
         held = contents()
+        sent = False  # True once *RCL was acknowledged
         try:
             self.write(f"*RCL {slot}")
+            sent = True
             time.sleep(0.2)
             st = self.status()
             if not st.any_output_on:
@@ -955,8 +967,15 @@ class SPD3303X:
                        "cannot be read)")
             except Exception as off_error:
                 off = f"the precautionary all-off reported: {off_error}"
-            raise SupplyError(f"memory {slot} was recalled (*RCL was sent), but the read-back failed "
-                              f"({e}); {off}") from e
+            what = (f"memory {slot} was recalled (*RCL was sent), but the read-back failed ({e})" if sent else
+                    f"recalling memory {slot} could not be confirmed ({e}); it may have been carried out")
+            raise SupplyError(f"{what}; {off}") from e
+        except BaseException:  # Ctrl-C: the recall may still have switched an output on
+            try:
+                self.all_off()
+            except Exception:
+                pass  # the interrupt is what the caller has to see
+            raise
         if st.any_output_on:
             switched = f"recalling memory {slot} switched an output on"
             try:
@@ -974,8 +993,8 @@ class SPD3303X:
                   **sp, "ocp_amps": ocp, "note": note}
         if problems:
             result["warning"] = ("recalled setpoints break the limits (" + "; ".join(problems)
-                                 + "); switching on will ask for approval (MCP server) or be refused (CLI) "
-                                 "until they are lowered")
+                                 + "); switching on will be refused, or ask for approval where the user can "
+                                 "allow it, until they are corrected")
         return result
 
     def recall_warnings(self, st: Status) -> list[str]:
@@ -1247,7 +1266,8 @@ class SPD3303X:
         stored = self.timer_steps(ch)[step - 1]
         if abs(stored["volts"] - v) > 0.0015 or abs(stored["amps"] - a) > 0.0015 or stored["seconds"] != seconds:
             raise SupplyError(f"CH{ch} timer step {step} reads back {stored} after setting "
-                              f"{v:.3f} V, {a:.3f} A, {seconds} s" + (f" (errors: {other})" if other else ""))
+                              f"{v:.3f} V, {a:.3f} A, {seconds} s" + (f" (errors: {other})" if other else "")
+                              + (f" (earlier errors: {earlier})" if earlier else ""))
         return {**stored, **({"errors": other} if other else {}),
                 **({"earlier_errors": earlier} if earlier else {})}
 
@@ -1391,6 +1411,8 @@ class SPD3303X:
         if dhcp is not None and now.get("dhcp") != dhcp:
             wrong.append("dhcp")
         if wrong:
+            keys = {"DHCP": "dhcp", "IP": "ip", "MASK": "mask", "GATE": "gateway"}
+            done = [c for c in done if keys[c.split()[0]] not in wrong]  # what did not stick was not applied
             raise SupplyError(f"LAN settings read back {now} (not as set: {', '.join(wrong)}); {applied()}")
         return now
 

@@ -136,6 +136,14 @@ def test_series_live_setpoints_above_30_volts_cannot_be_approved(limits):
     assert e.value.raises is None and not fake.out[1]
 
 
+def test_series_refuses_one_millivolt_above_30_volts():
+    fake = FakeSupply()
+    fake.track = 1
+    with pytest.raises(LimitError) as e:
+        psu(fake).set_channel(1, 30.001, 0.1)
+    assert e.value.raises is None and fake.sp[1][0] == 0
+
+
 def test_series_approval_stops_at_60_volts():
     assert Limits(ch1_volts=5).raised({"series_total": 64}).series_volts() == 60
 
@@ -198,6 +206,19 @@ def test_series_switch_on_checks_paused_steps_against_the_combined_cap():
     with pytest.raises(LimitError) as e:
         psu(fake, ch1_volts=12, ch2_volts=12).output(1, True)
     assert e.value.raises["series_total"] == 24 and not fake.out[1]
+
+
+@pytest.mark.parametrize("track, key, value", [(1, "series_total", 24), (2, "parallel_total", 2)])
+@pytest.mark.parametrize("timers", [(1,), (2,), (1, 2)])
+def test_coupled_switch_on_checks_either_channels_paused_steps(track, key, value, timers):
+    fake = FakeSupply()
+    fake.track = track
+    fake.sp = {1: [3.0, 0.1], 2: [3.0, 0.1]}
+    for c in timers:
+        fake.timer[c], fake.steps[c][0] = True, [12.0, 1.0, 5]
+    with pytest.raises(LimitError) as e:
+        psu(fake, ch1_volts=12, ch2_volts=12, ch1_amps=1, ch2_amps=1).output(1, True)
+    assert e.value.raises[key] == value and not fake.out[1]
 
 
 def test_series_switch_on_refuses_a_paused_step_above_30_volts():
@@ -281,8 +302,26 @@ def test_recall_warning_says_what_happens_next():
     fake = FakeSupply()
     fake.sp[2] = [9.0, 0.1]
     r = psu(fake, ch2_volts=5).recall(1)
-    assert r["warning"].endswith(
-        "; switching on will ask for approval (MCP server) or be refused (CLI) until they are lowered")
+    assert r["warning"].endswith(WARNING_END)
+
+
+WARNING_END = ("; switching on will be refused, or ask for approval where the user can allow it, "
+               "until they are corrected")
+
+
+@pytest.mark.parametrize("state", ["series_31_volts", "ocp_zero"])
+def test_recall_warning_is_true_where_nobody_can_approve(state):
+    fake = FakeSupply()
+    limits = {}
+    if state == "series_31_volts":
+        fake.track, fake.sp = 1, {1: [31.0, 0.1], 2: [31.0, 0.1]}
+    else:
+        fake.ocp[1], limits = 0.0, {"ch1_ocp": 1.0}
+    p = psu(fake, **limits)
+    assert p.recall(1)["warning"].endswith(WARNING_END)  # no promise of a question, no "lowered"
+    with pytest.raises(LimitError) as e:
+        p.output(1, True)
+    assert e.value.raises is None
 
 
 # ---- C5: errors that say what was done -------------------------------------
@@ -301,12 +340,30 @@ def test_recall_with_any_one_reply_lost():
             psu(fake).recall(1)
         except (SupplyError, TransportError) as e:
             if "*RCL 1" in fake.sent:
-                assert "memory 1 was recalled" in str(e) and "all-off" in str(e), str(e)
+                said = ("recalling memory 1 could not be confirmed" if fake.lost == "*OPC?"
+                        else "memory 1 was recalled")
+                assert said in str(e) and "all-off" in str(e), str(e)
                 assert "OUTP CH1,OFF" in fake.sent
             else:
                 assert fake.sp[1] == [0.0, 0.0]
         else:
             pytest.fail(f"reply {k} ({fake.lost}) lost without an error")
+
+
+def test_recall_that_was_never_sent_is_not_reported_as_done():
+    class NoWrite(FakeSupply):
+        def write(self, line):
+            if line.startswith("*RCL"):
+                raise TransportError("USB write failed: timed out")
+            super().write(line)
+
+    fake = NoWrite()
+    with pytest.raises(SupplyError) as e:
+        psu(fake).recall(1)
+    assert "*RCL 1" not in fake.sent and "OUTP CH1,OFF" in fake.sent
+    assert str(e.value).startswith("recalling memory 1 could not be confirmed (USB write failed: timed out); "
+                                   "it may have been carried out; ")
+    assert "was recalled" not in str(e.value)
 
 
 class SwitchesOn(LoadFake):
@@ -335,6 +392,23 @@ def test_recall_that_switches_on_and_loses_the_status_switches_off():
     with pytest.raises(SupplyError, match="memory 1 was recalled.*read-back failed.*all-off"):
         psu(fake).recall(1)
     assert not fake.out[1]
+
+
+def test_recall_interrupted_after_it_switched_on_switches_off():
+    class CtrlC(SwitchesOn):
+        pressed = False
+
+        def read(self, timeout=None):
+            r = super().read(timeout)
+            if self.out[1] and not self.pressed and self.sent[-1] == "SYST:STAT?":
+                self.pressed = True
+                raise KeyboardInterrupt
+            return r
+
+    fake = CtrlC(status_lost=False)
+    with pytest.raises(KeyboardInterrupt):
+        psu(fake).recall(1)
+    assert fake.pressed and not fake.out[1]
 
 
 def test_recall_reports_an_all_off_that_failed():
@@ -386,8 +460,16 @@ def test_lan_change_that_stops_at_the_first_command():
 def test_lan_settings_that_read_back_wrong_list_what_was_done():
     with pytest.raises(SupplyError, match="not as set: mask") as e:
         _set_lan(LanFails(ignore="MASK "))
-    assert str(e.value).endswith(
-        "already applied: DHCP OFF, IP 192.168.1.50, MASK 255.255.255.0, GATE 192.168.1.1")
+    # the mask did not stick, so it is not listed
+    assert str(e.value).endswith("already applied: DHCP OFF, IP 192.168.1.50, GATE 192.168.1.1")
+
+
+def test_lan_settings_none_of_which_stuck_are_not_called_applied():
+    fake = LanFails(ignore="MASK ")
+    fake.lan["DHCP"] = False
+    with pytest.raises(SupplyError, match="not as set: mask") as e:
+        psu(fake).set_lan(mask="255.255.255.0")
+    assert str(e.value).endswith("already applied: nothing confirmed")
 
 
 def test_lan_read_back_that_fails_lists_what_was_done():
@@ -432,14 +514,40 @@ def test_status_with_any_one_reply_lost():
 def test_status_stops_when_the_supply_is_unreachable():
     class Gone(FakeSupply):
         def read(self, timeout=None):
-            if self.sent[-1] != "SYST:STAT?":
+            if self.sent[-1] == "MEAS:VOLT? CH2":
                 raise Unreachable("cannot connect")
             return super().read(timeout)
 
     fake = Gone()
-    with pytest.raises(Unreachable):
-        psu(fake).snapshot()
-    assert fake.sent == ["SYST:STAT?", "INST?"]
+    fake.out[1] = True
+    snap = psu(fake).snapshot()
+    assert fake.sent[-1] == "MEAS:VOLT? CH2"  # nothing further is tried
+    assert snap["channels"]["CH1"]["output"] is True and snap["channels"]["CH1"]["set_volts"] == 0
+    assert snap["channels"]["CH2"]["amps"] is None and "ocp_message" not in snap
+    assert snap["errors"][0] == "CH2 volts: cannot connect"
+    assert snap["errors"][1:] and all(e.endswith("not read (the supply could not be reached)")
+                                      for e in snap["errors"][1:])
+
+
+def test_status_gives_up_on_a_silent_supply_after_two_reads():
+    class Silent(FakeSupply):
+        def read(self, timeout=None):
+            if self.sent[-1] != "SYST:STAT?":
+                raise NoReply("no reply")
+            return super().read(timeout)
+
+    fake = Silent()
+    fake.out[1] = True
+    snap = psu(fake).snapshot()
+    assert len(fake.sent) == 3 and snap["channels"]["CH1"]["output"] is True
+    assert snap["errors"][:2] == ["selected: no reply", "CH1 set_volts: no reply"]
+    assert snap["errors"][2] == "CH1 set_amps: not read (two reads in a row went unanswered)"
+
+
+def test_status_keeps_reading_when_unanswered_reads_are_apart():
+    snap = psu(Odd({"INST?": None, "CH1:CURR?": None, "MEAS:CURR? CH2": None})).snapshot()
+    assert snap["channels"]["CH2"]["watts"] == 0
+    assert not [e for e in snap["errors"] if "not read" in e]
 
 
 def test_normal_status_has_no_errors_key():
@@ -470,6 +578,20 @@ def test_gateway_zero_means_none_and_is_allowed():
     assert now["gateway"] == "0.0.0.0"
 
 
+def test_old_queue_entries_survive_a_failed_read_back():
+    class Ignores(FakeSupply):
+        def write(self, line):
+            if line.startswith("TIME:SET "):
+                self.sent.append(line)
+                return
+            super().write(line)
+
+    fake = Ignores()
+    fake.errors.append("-113,Undefined header,OLD")
+    with pytest.raises(SupplyError, match="earlier errors: .*-113,Undefined header,OLD"):
+        psu(fake).set_timer_step(1, 1, 5, 0.1, 3)
+
+
 # ---- C17: an OCP of 0 A ----------------------------------------------------
 
 @pytest.mark.parametrize("track", [0, 1, 2])
@@ -480,6 +602,14 @@ def test_ocp_of_zero_does_not_count_as_armed(track):
     with pytest.raises(LimitError, match="CH1 over-current protection reads 0 A.*between 0.001 A and 1 A") as e:
         psu(fake, ch1_ocp=1.0, ch2_ocp=1.0).output(1, True)
     assert e.value.raises is None and not fake.out[1]
+
+
+def test_ocp_below_one_milliamp_does_not_count_as_armed():
+    fake = Odd({"CH1:OCP?": "0.0005"})
+    with pytest.raises(LimitError, match="does not count as armed") as e:
+        psu(fake, ch1_ocp=1.0).output(1, True)
+    assert e.value.raises is None and not fake.out[1]
+    assert "does not count as armed" in psu(fake, ch1_ocp=1.0).recall(1)["warning"]
 
 
 def test_ocp_of_zero_without_a_requirement_changes_nothing():
