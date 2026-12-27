@@ -41,7 +41,7 @@ def test_timer_step_stored_and_spurious_error_drained(fake):
     fake.errors.append("-113,Undefined header,OTHER")
     step = p.set_timer_step(1, 2, 5, 0.1, 3)
     assert (step["volts"], step["amps"], step["seconds"]) == (5.0, 0.1, 3)
-    assert step["errors"] == ["-113,Undefined header,OTHER"]
+    assert step["earlier_errors"] == ["-113,Undefined header,OTHER"] and "errors" not in step
     assert fake.errors == []  # the -103 that every TIME:SET logs is gone
 
 

@@ -81,9 +81,9 @@ def test_series_approval_does_not_open_up_64_volts(fake, monkeypatch):
     fake.track = 1
     run(srv.spd_set(1, Ctx(True), volts=16))  # 32 V across the output, approved
     ctx = Ctx(False)
-    with pytest.raises(Exception):
-        run(srv.spd_set(1, ctx, volts=32))  # 64 V: must ask again
-    assert ctx.asked and fake.sp[1][0] == 16.0
+    with pytest.raises(Exception, match="30 V per channel the supply allows in series mode"):
+        run(srv.spd_set(1, ctx, volts=32))  # 64 V: beyond the supply, nothing to approve
+    assert not ctx.asked and fake.sp[1][0] == 16.0
 
 
 def test_parallel_approval_covers_the_combined_current(fake):
@@ -106,7 +106,7 @@ def test_ch2_amps_cap_bounds_the_parallel_current(fake):
 def test_limits_raised_keeps_combined_bounds():
     lim = Limits(ch1_volts=5).raised({"ch1_volts": 16, "ch2_volts": 16, "series_total": 32})
     assert lim.series_volts() == 32
-    assert Limits().series_volts() == 64 and Limits(ch2_volts=10).series_volts() == 10
+    assert Limits().series_volts() == 60 and Limits(ch2_volts=10).series_volts() == 10
     assert Limits(ch2_amps=1).parallel_amps() == 1
 
 
@@ -252,4 +252,4 @@ def test_cli_raw_query_cannot_carry_a_command(monkeypatch, line):
 def test_limits_raised_totals_do_not_depend_on_key_order():
     a = Limits().raised({"ch1_volts": 32, "ch2_volts": 32, "series_total": 40})
     b = Limits().raised({"series_total": 40, "ch1_volts": 32, "ch2_volts": 32})
-    assert a.series_volts() == b.series_volts() == 64
+    assert a.series_volts() == b.series_volts() == 60
