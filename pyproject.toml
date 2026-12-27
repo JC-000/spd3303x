@@ -34,7 +34,7 @@ Documentation = "https://github.com/JC-000/spd3303x/tree/main/docs"
 
 [project.scripts]
 spd3303x = "siglent_spd3303x.cli:main"
-spd3303x-mcp = "siglent_spd3303x.mcp_server:main"
+spd3303x-mcp = "siglent_spd3303x.cli:mcp_main"
 
 [dependency-groups]
 dev = ["pytest>=8"]
