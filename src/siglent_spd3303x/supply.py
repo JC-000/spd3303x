@@ -16,13 +16,14 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, Literal
 
 from .firmware import split_firmware
-from .transport import NoReply, Transport
+from .transport import NoReply, Transport, Unreachable
 
 HW_MAX_VOLTS = 32.0
 HW_MAX_AMPS = 3.2
 CH3_VOLTS = (2.5, 3.3, 5.0)  # selected by the front-panel switch; not readable remotely
 OCP_OFF_AMPS = 3.5  # the default OCP setting, above the 3.2 A maximum: never trips
 RAMP_GRACE_S = 10.0  # how far past its planned time a soft start may run before it stops
+RAMP_CHECK_S = 0.2  # the longest a soft start waits between calls of its stop check
 TIMER_STEPS = 5
 TIMER_MAX_S = 10000
 # Every valid TIME:SET logs this error although the step is stored (verified).
@@ -61,6 +62,10 @@ class LimitError(SupplyError):
         # server): series and parallel approvals mean something else in
         # another mode.
         self.tracking: str | None = None
+        # The MCP server's all-off count when the request was refused.
+        self.epoch: int | None = None
+        # The outputs as they were then, for the approval prompt; None: could not be read.
+        self.state: dict | None = None
 
 
 def _env_float(name: str) -> float | None:
@@ -326,6 +331,10 @@ def _channel(ch: int, allowed: tuple[int, ...] = (1, 2)) -> int:
     return ch
 
 
+class _RampStop(Exception):
+    """A soft start's stop check raised: stop, as opposed to a failure."""
+
+
 @dataclass
 class SPD3303X:
     transport: Transport
@@ -374,6 +383,46 @@ class SPD3303X:
                 if attempt == attempts - 1 and problems is not None:
                     problems.append(f"{cmd}: {e}")
         return False
+
+    def _off_and_confirm(self, ch: int, coupled: bool = False, timer: bool = False) -> tuple[str, str]:
+        """Switch CH1/CH2 off on a clean-up path and say what is known: ("off" |
+        "unconfirmed" | "on", text). Only "off" was read back as off. `coupled`
+        checks both channels, `timer` stops the channel's timer too. Never
+        raises an Exception."""
+        chans = (1, 2) if coupled else (ch,)
+
+        def send() -> bool:
+            stopped = not timer or self._try_write(f"TIME CH{ch},OFF", attempts=2)
+            return self._try_write(f"OUTP CH{ch},OFF", attempts=2) and stopped
+
+        def read_back() -> str:
+            deadline = time.monotonic() + self.confirm_s
+            state = "unconfirmed"
+            while True:
+                try:
+                    st = self.status()
+                    if st.tracking in _TRACK_CODE:
+                        if not (any(st.channel(c).output for c in chans) or (timer and st.channel(ch).timer)):
+                            return "off"
+                        state = "on"
+                except Exception:
+                    pass  # no trustworthy status from this read
+                if time.monotonic() > deadline:
+                    return state
+                time.sleep(0.1)
+
+        acked = send()
+        state = read_back()
+        if state == "on":
+            acked = send() or acked
+            state = read_back()
+        if state == "off":
+            return state, f"CH{ch} has been switched off (confirmed)"
+        if state == "on":
+            return state, f"CH{ch} STILL READS ON after OFF was sent twice: switch it off at the front panel"
+        sent = (f"OFF was acknowledged for CH{ch}, but" if acked
+                else f"OFF was sent to CH{ch} but not acknowledged, and")
+        return state, f"{sent} its state could not be read back: check the front panel"
 
     def _float(self, cmd: str) -> float:
         reply = self.query(cmd)
@@ -819,18 +868,8 @@ class SPD3303X:
             self.all_off()
             raise SupplyError(f"recalling memory {slot} switched an output on; all outputs are now off")
         sp = {f"CH{c}": dict(zip(("set_volts", "set_amps"), self.setpoints(c))) for c in (1, 2)}
-        problems = []
-        for c in (1,) if st.tracking in ("series", "parallel") else (1, 2):
-            try:
-                self._check_live_setpoints(c, st)
-            except LimitError as e:
-                problems.append(str(e))
+        problems = self.recall_warnings(st)
         ocp = {f"CH{c}": self.ocp(c) for c in (1, 2)}
-        for c in (1, 2):
-            need = self._ocp_need(c, st.tracking)
-            if need is not None and ocp[f"CH{c}"] > need + 1e-9:
-                problems.append(f"CH{c} over-current protection is {ocp[f'CH{c}']:g} A, above the "
-                                f"{need:g} A this project requires")
         result = {"slot": slot, "tracking": st.tracking, "tracking_changed": st.tracking != before.tracking,
                   **sp, "ocp_amps": ocp,
                   "note": "the recall also restored the slot's timer steps (see timer_get)"}
@@ -839,11 +878,30 @@ class SPD3303X:
                                  + "); switching on will be refused until they are lowered")
         return result
 
+    def recall_warnings(self, st: Status) -> list[str]:
+        """What CH1/CH2's setpoints and OCP settings break in tracking mode
+        `st.tracking`: values over a limit, OCP above a required level. Only
+        queries; empty when there is nothing to warn about."""
+        problems = []
+        for c in (1,) if st.tracking in ("series", "parallel") else (1, 2):
+            try:
+                self._check_live_setpoints(c, st)
+            except LimitError as e:
+                problems.append(str(e))
+        ocp = {c: self.ocp(c) for c in (1, 2)}
+        for c in (1, 2):
+            need = self._ocp_need(c, st.tracking)
+            if need is not None and ocp[c] > need + 1e-9:
+                problems.append(f"CH{c} over-current protection is {ocp[c]:g} A, above the "
+                                f"{need:g} A this project requires")
+        return problems
+
     # ---- soft start -------------------------------------------------------
 
     def ramp(self, ch: int, volts: float, amps: float, seconds: float, steps: int | None = None,
              abort_amps: float | None = None, stop_on_cc: bool = True, max_seconds: float = 600,
-             on_step: Callable[[dict], None] | None = None) -> dict:
+             on_step: Callable[[dict], None] | None = None,
+             check: Callable[[], None] | None = None) -> dict:
         """Soft start: switch CH1/CH2 on at 0 V with the given current limit and
         raise the voltage to `volts` in equal steps over `seconds`, measuring at
         each step. Stops, and switches the output off, if the current goes above
@@ -857,7 +915,10 @@ class SPD3303X:
         and a required OCP are checked before anything changes, so a LimitError
         means nothing was sent; switching on goes through output() with all its
         checks. Returns the step log; on
-        success the output is left on at `volts`."""
+        success the output is left on at `volts`. `check` is a stop request,
+        called before the first write, before each step and at least every
+        RAMP_CHECK_S s of a step's wait: raising from it stops the soft start,
+        with the output switched off if it was already on."""
         _channel(ch)
         st = self.status()
         coupled = st.tracking in ("series", "parallel")
@@ -893,6 +954,19 @@ class SPD3303X:
             raise SupplyError("the supply shows 'Over current protect!' (every command takes ~2 s until "
                               "it is cleared, too slow for a soft start): ask the user to press one "
                               "front-panel arrow key first")
+        if check:
+            try:
+                check()
+            except Exception as e:
+                raise SupplyError(f"soft start not started: {e}; nothing was sent") from e
+
+        def stop_check() -> None:
+            if check:
+                try:
+                    check()
+                except Exception as e:
+                    raise _RampStop(e) from e
+
         self.set_channel(ch, 0.0, limit)
         try:
             self.output(ch, True, expect_volts=0.0, expect_amps=limit)
@@ -909,10 +983,18 @@ class SPD3303X:
         try:
             cc_run = 0
             for i in range(1, steps + 1):
+                stop_check()
                 v_i = round(target * i / steps, 3)
                 self.set_channel(ch, volts=v_i)
                 # measure at the end of the step's slot, so command time does not add up
-                time.sleep(max(0.3, t0 + i * dwell - time.monotonic()))
+                wait = max(0.3, t0 + i * dwell - time.monotonic())
+                if check is None:
+                    time.sleep(wait)
+                else:  # in slices, so that a stop does not wait for the step to end
+                    end = time.monotonic() + wait
+                    while (left := end - time.monotonic()) > 0:
+                        time.sleep(min(RAMP_CHECK_S, left))
+                        stop_check()
                 cs = self.status().channel(ch)
                 r = self.measure(ch)
                 entry = {"t": round(time.monotonic() - t0, 2), "set_volts": v_i, "volts": r.volts,
@@ -942,7 +1024,9 @@ class SPD3303X:
             self._try_write(f"OUTP CH{ch},OFF", problems, attempts=2)
             if not isinstance(e, Exception):
                 raise
-            raise SupplyError(f"soft start failed at step {len(log) + 1} ({e}); "
+            what = (f"soft start stopped at step {len(log) + 1} of {steps}: {e}" if isinstance(e, _RampStop)
+                    else f"soft start failed at step {len(log) + 1} ({e})")
+            raise SupplyError(f"{what}; "
                               + ("switching off failed too: check the front panel" if problems
                                  else f"CH{ch} has been switched off")) from e
         if reason:

@@ -38,6 +38,9 @@ class NoReply(TransportError):
     """A query got no answer. The SPD3303X stays silent on queries it does not
     recognise (it only logs -113 in SYST:ERR? for some of them)."""
 
+class Unreachable(TransportError):
+    """Every attempt to open a LAN connection to the supply failed."""
+
 
 @dataclass
 class UsbDevice:
@@ -291,7 +294,7 @@ class TcpTransport(Transport):
                 problem = e
                 if sock is not None:
                     sock.close()
-        raise TransportError(f"cannot connect to {self._addr[0]}:{self._addr[1]}: {problem}")
+        raise Unreachable(f"cannot connect to {self._addr[0]}:{self._addr[1]}: {problem}")
 
     def _drop(self) -> None:
         """After a missed reply, a late one may still arrive. A raw socket has no
