@@ -821,14 +821,14 @@ class SPD3303X:
                     self._check_expected(ch, expect_volts, expect_amps)
                     self._switch_on_checks(ch, st)
                 except Exception as e:
-                    tripped = self._ocp_trip_message(ch, before)  # before OFF, which clears the CC flag
-                    if self._try_write(f"OUTP CH{ch},OFF", attempts=2):
-                        after = "OFF has been sent"
-                    else:
-                        after = "sending OFF also failed"
+                    # before OFF, which clears the CC flag; not on a failing link, where OFF must not wait
+                    tripped = (None if isinstance(e, (NoReply, Unreachable))
+                               else self._ocp_trip_message(ch, before))
+                    state, after = self._off_and_confirm(ch, coupled)  # read back, not just sent
                     if tripped:
                         raise SupplyError(f"{tripped}; {after}") from e
-                    raise SupplyError(f"switching CH{ch} on failed ({e}); {after}, check the front panel") from e
+                    check = ", check the front panel" if state == "off" else ""  # the other texts say it
+                    raise SupplyError(f"switching CH{ch} on failed ({e}); {after}{check}") from e
             else:
                 acked, sent = send_off(requested=True)
                 failure = None
@@ -1119,6 +1119,7 @@ class SPD3303X:
         if mode not in _TRACK_CODE:
             raise SupplyError(f"tracking must be one of {', '.join(_TRACK_CODE)}")
         st = self.status()
+        _known_mode(st)
         if st.any_output_on:
             raise SupplyError("switch CH1 and CH2 off before changing the tracking mode")
         if st.ch1.timer or st.ch2.timer:
@@ -1149,6 +1150,7 @@ class SPD3303X:
         if slot not in range(1, 6):
             raise SupplyError("memory slot must be 1-5")
         before = self.status()
+        _known_mode(before)
         if before.any_output_on:
             raise SupplyError("switch CH1 and CH2 off before recalling a memory: it changes the setpoints")
         # BENCH X4: whether a paused program survives a recall has not been checked.
@@ -1267,6 +1269,7 @@ class SPD3303X:
         with the output switched off if it was already on."""
         _channel(ch)
         st = self.status()
+        _known_mode(st)
         coupled = st.tracking in ("series", "parallel")
         if ch == 2 and coupled:
             raise SupplyError(f"the supply is in {st.tracking} mode: ramp CH1, which CH2 follows")
@@ -1278,7 +1281,7 @@ class SPD3303X:
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 1 <= seconds <= max_seconds:
             raise SupplyError(f"seconds must be from 1 to {max_seconds:g}")
         if steps is None:
-            steps = max(2, min(100, round(seconds)))
+            steps = max(2, min(100, int(seconds)))
         if isinstance(steps, bool) or not isinstance(steps, int) or not 2 <= steps <= 200:
             raise SupplyError("steps must be a whole number from 2 to 200")
         if seconds / steps < 1:
@@ -1288,8 +1291,8 @@ class SPD3303X:
                                        or not math.isfinite(abort_amps) or abort_amps <= 0):
             raise SupplyError("abort_amps must be a positive number")
         # Every step's commands normally take well under a second; past this
-        # the ramp is running slow and stops, so its total time stays bounded
-        # (the MCP server's spd_all_off waits for it).
+        # the ramp is running slow and stops, so that the time it holds the
+        # supply stays bounded.
         deadline = time.monotonic() + seconds + RAMP_GRACE_S
         # before the limit checks, so that nobody is asked to approve a ramp that
         # would then be refused; it only re-selects the selected channel
@@ -1307,7 +1310,7 @@ class SPD3303X:
             try:
                 check()
             except Exception as e:
-                raise SupplyError(f"soft start not started: {e}; nothing was sent") from e
+                raise SupplyError(f"soft start not started: {e}; nothing was changed on the supply") from e
 
         def stop_check() -> None:
             if check is not None:
@@ -1333,7 +1336,10 @@ class SPD3303X:
 
         def switch_off() -> tuple[str, str]:
             try:
-                return self._off_and_confirm(ch, coupled)
+                state, text = self._off_and_confirm(ch, coupled)
+                if state == "off" and coupled:  # both were read back
+                    text += "; CH2 reads off too"
+                return state, text
             except BaseException:  # Ctrl-C during the clean-up (it raises no Exception)
                 self._try_write(f"OUTP CH{ch},OFF", attempts=2)
                 raise
@@ -1382,8 +1388,8 @@ class SPD3303X:
                 if reason:
                     break
         except BaseException as e:  # Ctrl-C included: never leave a half-finished ramp on
-            if not isinstance(e, Exception):  # no confirm wait
-                self._try_write(f"OUTP CH{ch},OFF", attempts=2)
+            if not isinstance(e, Exception):
+                switch_off()  # read back and sent again: no reply will carry a warning
                 raise
             _, text = switch_off()
             what = (f"soft start stopped at step {len(log) + 1} of {steps}: {e}" if isinstance(e, _RampStop)
@@ -1417,7 +1423,7 @@ class SPD3303X:
             warnings.append(f"CH{ch} is ON at {target:g} V (the ramp completed), but reading its setpoints "
                             f"back failed: {e}")
         except BaseException:  # Ctrl-C
-            self._try_write(f"OUTP CH{ch},OFF", attempts=2)
+            switch_off()
             raise
         return {"channel": f"CH{ch}", "completed": True, "output": True, "set_volts": set_v,
                 "set_amps": set_a, **({"warning": "; ".join(warnings)} if warnings else {}), **note,
@@ -1447,13 +1453,18 @@ class SPD3303X:
             # Raising it past this project's requirement is fine with the outputs
             # off (switching on checks it), but not while it is protecting a load.
             st = self.status()
+            _known_mode(st)
             need = self._ocp_need(ch, st.tracking)
             powered = st.any_output_on if st.tracking in ("series", "parallel") else st.channel(ch).output
             if need is not None and a > need + 1e-9 and powered:
                 raise LimitError(f"CH{ch} over-current protection of {a:g} A is above the {need:g} A this "
                                  f"project requires, and the output is on", self._ocp_raises(ch, st.tracking, a))
-        self.write(f"CH{ch}:OCP {a:.3f}")
-        actual = self.ocp(ch)
+        try:
+            self.write(f"CH{ch}:OCP {a:.3f}")
+            actual = self.ocp(ch)
+        except Exception as e:
+            raise SupplyError(f"setting CH{ch} over-current protection to {a:.3f} A could not be confirmed "
+                              f"({e}); it may have been applied: read it back") from e
         if abs(actual - a) > 0.0015:
             raise SupplyError(f"CH{ch} OCP reads back {actual:.3f} A after setting {a:.3f} A")
         return actual

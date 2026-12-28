@@ -372,7 +372,26 @@ def test_all_off_just_as_a_ramp_starts(fake, version, monkeypatch):
 
 @BOTH
 @pytest.mark.parametrize("first", ["output", "all off"])
-def test_no_switch_on_survives_an_overlapping_all_off(fake, version, first):
+def test_no_switch_on_survives_an_overlapping_all_off(fake, version, first, monkeypatch):
+    held, tried = srv._lock, [0]
+
+    class Lock:  # counts the calls that have reached the lock
+        def acquire(self, *a, **k):
+            tried[0] += 1
+            return held.acquire(*a, **k)
+
+        def release(self):
+            held.release()
+
+        def __enter__(self):
+            self.acquire()
+
+        def __exit__(self, *exc):
+            self.release()
+
+    monkeypatch.setattr(srv, "_lock", Lock())
+    waiting = lambda: tried[0]
+
     async def go():
         async with client(version) as c:
             for _ in range(20):
@@ -384,8 +403,9 @@ def test_no_switch_on_survives_an_overlapping_all_off(fake, version, first):
                 try:
                     tasks = []
                     for name, arguments in calls:
+                        taken = waiting()
                         tasks.append(asyncio.create_task(c.call_tool(name, arguments)))
-                        await asyncio.sleep(0.03)
+                        await until(lambda: waiting() > taken)
                 finally:
                     srv._lock.release()
                 await asyncio.gather(*tasks)

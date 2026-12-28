@@ -132,7 +132,7 @@ _ramps_stopped_by_off = 0  # changed under _lock, by the ramp's check
 # Worker threads for spd_all_off and the switch-offs alone, without a bound:
 # calls that wait for the supply or sleep must never keep a stop from starting.
 _off_limiter = anyio.CapacityLimiter(math.inf)
-# Set by SIGTERM/SIGINT: a running soft start stops, and _run starts nothing
+# Set by SIGTERM/SIGINT/SIGHUP: a running soft start stops, and _run starts nothing
 # but a switch-off. Tools that do not go through _run are not held back.
 _stopping = threading.Event()
 _stop_seen = False  # tested before _stopping.set(), which a second signal must not re-enter
@@ -251,8 +251,16 @@ Interval = Annotated[float, Field(ge=0, le=60), NOT_BOOL]
 # spd_output's expect_*: no range in the schema, and booleans are let through, so
 # that nothing in them can refuse a switch-off. The tool checks them as Volts and
 # Amps when it switches on.
-Unchecked = Annotated[float, WrapValidator(lambda value, number: value if isinstance(value, bool)
-                                           else number(value))]
+def _number_if_one(value: object, number: Callable[[object], float]) -> object:
+    if isinstance(value, bool):
+        return value
+    try:
+        return number(value)
+    except ValidationError:
+        return value  # _check_expected refuses it when switching on
+
+
+Unchecked = Annotated[float, WrapValidator(_number_if_one)]
 
 
 def _check_expected(expect_volts: float | None, expect_amps: float | None) -> None:
@@ -818,9 +826,10 @@ async def spd_output(channel: AnyChannel, on: bool, ctx: Context,
     is sent OFF again, and the error says CH3 may be on. Where the project has
     CH3 disabled, each switch-on of it asks the user. Switching off CH1 or CH2
     also stops a spd_ramp running on it (in series or parallel mode, from
-    either channel). Switching off a channel whose timer is running only
-    pauses the program, and the reply says so. With on false, expect_volts and
-    expect_amps are ignored, whatever their value, and the reply says so."""
+    either channel). Another channel's switch-off waits for a running ramp to
+    end; spd_all_off does not. Switching off a channel whose timer is running
+    only pauses the program, and the reply says so. With on false, expect_volts
+    and expect_amps are ignored, whatever their value, and the reply says so."""
     if not on:
         result = await _switch_off(channel, lambda psu: psu.output(channel, False))
         given = [name for name, value in (("expect_volts", expect_volts), ("expect_amps", expect_amps))
@@ -848,7 +857,7 @@ RAMP_MAX_S = 60
 async def spd_ramp(channel: Channel, volts: Volts, amps: Amps, seconds: RampSeconds, ctx: Context,
                    abort_amps: AbortAmps | None = None, steps: RampSteps | None = None) -> dict | InputRequiredResult:
     """Soft start: switch CH1 or CH2 on at 0 V with current limit `amps`, then
-    raise the voltage to `volts` in equal steps over `seconds` (1-60; about
+    raise the voltage to `volts` in equal steps over `seconds` (2-60; about
     one step a second unless `steps` is given), measuring at each step. Use it
     for the first power-up of old or unknown equipment, or loads with large
     capacitors: a fault shows as current at a low voltage, and there is no
@@ -863,9 +872,9 @@ async def spd_ramp(channel: Channel, volts: Volts, amps: Amps, seconds: RampSeco
     user is asked directly). The reply has the step log (set and measured
     volts, amps, CV/CC). In series or parallel mode ramp CH1; `volts` and
     `amps` are per channel (series: the output gets twice `volts`). Refused
-    while 'Over current protect!' is on the screen; stops if the supply falls
-    more than 10 s behind (it answers slowly). Cancelling the call, a client
-    disconnect, a server shutdown, spd_all_off, or spd_output or spd_timer
+    while 'Over current protect!' is on the screen; stops if still running
+    10 s after its planned end (the last step is not stopped for that).
+    Cancelling the call, a client disconnect, a server shutdown, spd_all_off, or spd_output or spd_timer
     with on false for this channel (either channel in series or parallel mode)
     stops a running ramp and switches the output off; any reply is then an
     error. After the ramp's last check, just before it ends, a cancel,
@@ -908,8 +917,8 @@ def spd_all_off() -> dict:
     mode are cancelled. Waiting spd_save, spd_display, spd_lan_config and
     read-only calls still run. Over a LAN connection that cannot be reached it
     gives up after about 30 s (about a minute if the supply accepts connections
-    but does not answer) and says to use another connection or the front
-    panel."""
+    but does not answer; with an approval in force about 45 s and 80 s) and
+    says to use another connection or the front panel."""
     _cancel_questions()  # at once, not after waiting for the supply
     ended = False
     try:
@@ -983,8 +992,9 @@ def spd_recall(slot: Slot) -> dict:
     steps and the tracking mode, replacing the current ones. Refused while CH1
     or CH2 is on or a timer program is paused. Returns the recalled setpoints,
     OCP and mode, and says when nothing changed (the slot may be empty). A
-    warning says what breaks the limits: switching on will ask. If reading back
-    fails after the recall was sent, CH1 and CH2 are switched off (CH3, which a
+    warning says what breaks the limits: switching on will be refused, or ask
+    for approval where the user can allow it, until they are corrected. If
+    reading back fails after the recall was sent, CH1 and CH2 are switched off (CH3, which a
     recall does not change, is left alone); if an output reads on after the
     recall, everything is switched off, CH3 included. Approvals above the cap
     end if the recall fails after it was sent, or changes the tracking mode. A
@@ -1033,7 +1043,8 @@ def _recheck_recall(psu: SPD3303X, result: dict, approved: bool) -> None:
         return
     ended = "the approvals ended with this recall, and " if approved else ""
     result["warning"] = (f"the recalled settings break this project's cap ({'; '.join(problems)}); {ended}"
-                         "switching on will ask for approval (a client that cannot ask refuses)")
+                         "switching on will be refused, or ask for approval where the user can allow it, "
+                         "until they are corrected")
 
 
 @mcp.tool(annotations=POWERS_LOAD)  # raising or disarming it takes a protection away
@@ -1047,7 +1058,7 @@ async def spd_ocp(channel: Channel, amps: OcpAmps, ctx: Context) -> dict | Input
     front-panel arrow key. Read the setting from spd_status. In parallel mode
     CH1's setting guards the combined output and CH2's is ignored, so CH1's
     must meet both channels' requirements. If this
-    project requires OCP (spd_status 'cap', ch1_ocp/ch2_ocp), outputs only
+    project requires OCP (spd_status 'cap', ch1_ocp/ch2_ocp), CH1 and CH2 only
     switch on with it at or below that, and raising it above while the output
     is on asks the user. The setting survives a power cycle: set it back to
     3.5 A when finished if that is how it was found."""
@@ -1152,7 +1163,7 @@ def spd_errors() -> dict:
 
 
 def _stop(signum: int, frame: object) -> None:
-    """SIGTERM/SIGINT. Runs on the event-loop thread, so it must not block: a
+    """SIGTERM/SIGINT/SIGHUP. Runs on the event-loop thread, so it must not block: a
     thread waits for the call that holds the supply (a soft start sees
     _stopping and switches its output off) and then ends the process. Nothing is
     switched off here: an output that was on before stays on."""
@@ -1175,7 +1186,7 @@ def main() -> None:
     except SupplyError as e:
         print(f"spd3303x-mcp: {e}", file=sys.stderr)
         sys.exit(2)
-    for signum in (signal.SIGTERM, signal.SIGINT):
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, _stop)
     anyio.run(_serve)
 

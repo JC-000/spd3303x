@@ -261,7 +261,7 @@ def test_recall_warns_against_the_cap_once_the_approvals_end(fake, version):
     result = data(version, "spd_recall", slot=2)
     assert not srv._overrides and result["overrides"] == "cleared (the tracking mode changed)"
     assert "CH1 voltage setpoint" in result["warning"] and "above the limit of 5 V" in result["warning"]
-    assert "approvals ended" in result["warning"] and "switching on will ask" in result["warning"]
+    assert "approvals ended" in result["warning"] and "switching on will be refused, or ask for approval" in result["warning"]
 
 
 def test_recall_in_the_same_mode_keeps_approvals(fake):

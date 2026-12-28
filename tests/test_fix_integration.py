@@ -15,11 +15,13 @@ import pytest
 
 import siglent_spd3303x.cli as cli
 import siglent_spd3303x.mcp_server as srv
-from siglent_spd3303x.supply import SPD3303X
+from siglent_spd3303x.supply import SPD3303X, SupplyError
+from siglent_spd3303x.transport import NoReply, Unreachable
 
-from test_fix_w3a import BOTH, RAMP, _server_state, cancel, client, released, until  # noqa: F401
+from test_fix_w3a import BOTH, RAMP, _server_state, cancel, client, released, server, until  # noqa: F401
 from test_fix_w4 import cl, handlers  # noqa: F401
-from test_ramp import LoadFake
+from test_ramp import LoadFake, clock  # noqa: F401
+from test_supply import FakeSupply, psu
 
 
 class Fake(LoadFake):
@@ -156,7 +158,8 @@ import runpy
 import sys
 import time
 
-from test_ramp import LoadFake
+from test_ramp import LoadFake, clock  # noqa: F401
+from test_supply import FakeSupply, psu
 
 log, fake_cli = sys.argv[1:3]
 write = LoadFake.write
@@ -244,3 +247,177 @@ def test_cli_on_interrupted_in_its_last_read_back(cl, handlers):  # noqa: F811
     assert cli.main(["on", "1"]) == 130
     assert fired and cl.sent.index("OUTP CH1,ON") < cl.sent.index("OUTP CH1,OFF")
     assert not cl.out[1]
+
+
+# ---- the fix pass after the merged review -----------------------------------
+
+class StrayFirst(LoadFake):
+    """Answers the next status query with a stray `1` (the reply to *OPC?)."""
+
+    stray = False
+
+    def write(self, line):
+        super().write(line)
+        if self.stray and line == "SYST:STAT?":
+            self.stray, self._reply = False, "1"
+
+
+def writes_of(fake):
+    return [line for line in fake.sent if "?" not in line and not line.startswith("INST ")]
+
+
+@pytest.mark.parametrize("call", [
+    lambda p: p.set_tracking("series"),
+    lambda p: p.recall(1),
+    lambda p: p.ramp(1, 4, 0.5, 2),
+    lambda p: p.set_ocp(1, 3.0),
+], ids=["set_tracking", "recall", "ramp", "set_ocp"])
+def test_an_unknown_mode_opens_no_outputs_off_interlock(call):
+    fake = StrayFirst(ohms=1000.0)
+    fake.sp[1], fake.out[1], fake.ocp[1] = [5.0, 0.1], True, 0.4
+    fake.stray = True
+    with pytest.raises(SupplyError, match="reports tracking mode"):
+        call(psu(fake, ch1_ocp=0.5))
+    assert writes_of(fake) == [] and fake.out[1]
+
+
+class DropsOff(LoadFake):
+    """Acknowledges and ignores the first `drop` OFFs."""
+
+    drop = 1
+
+    def write(self, line):
+        if self.drop and line == "OUTP CH1,OFF":
+            self.drop -= 1
+            self.sent.append(line)
+            return
+        super().write(line)
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, asyncio.CancelledError])
+def test_a_cancelled_ramp_reads_off_back_and_sends_it_again(clock, interrupt):
+    fake = DropsOff(ohms=1000.0)
+
+    def check():
+        if fake.out[1] and fake.sp[1][0] > 0:
+            raise interrupt()
+
+    with pytest.raises(interrupt):
+        psu(fake).ramp(1, 4, 0.5, 2, check=check)
+    assert not fake.out[1] and fake.sent.count("OUTP CH1,OFF") == 2
+
+
+def test_an_interrupt_in_the_last_read_back_of_a_ramp_confirms_off(clock):
+    class Interrupted(DropsOff):
+        def write(self, line):
+            if line == "CH1:VOLT?" and self.sent.count("MEAS:POWE? CH1") == 2:
+                raise KeyboardInterrupt
+            super().write(line)
+
+    fake = Interrupted(ohms=1000.0)
+    with pytest.raises(KeyboardInterrupt):
+        psu(fake).ramp(1, 4, 0.5, 2)
+    assert not fake.out[1]
+
+
+def test_an_undone_switch_on_reads_off_back_and_sends_it_again(clock):
+    class Knob(DropsOff):
+        def write(self, line):
+            super().write(line)
+            if line == "OUTP CH1,ON":
+                self.sp[1][0] = 9.0
+
+    fake = Knob(ohms=1000.0)
+    fake.sp[1] = [5.0, 0.1]
+    with pytest.raises(SupplyError, match=r"CH1 has been switched off \(confirmed\)"):
+        psu(fake).output(1, True, expect_volts=5)
+    assert not fake.out[1]
+
+
+@pytest.mark.parametrize("error", [NoReply, Unreachable])
+def test_a_switch_on_on_a_failing_link_sends_off_before_reading(clock, error):
+    class Lost(LoadFake):
+        def write(self, line):
+            super().write(line)
+            if line == "OUTP CH1,ON":
+                raise error("lost")
+
+    fake = Lost(ohms=1000.0)
+    fake.sp[1] = [5.0, 0.1]
+    with pytest.raises(SupplyError, match="switching CH1 on failed"):
+        psu(fake).output(1, True)
+    assert fake.sent[fake.sent.index("OUTP CH1,ON") + 1] == "OUTP CH1,OFF" and not fake.out[1]
+
+
+@pytest.mark.parametrize("track", [1, 2], ids=["series", "parallel"])
+def test_a_coupled_ramp_stop_names_both_channels(clock, track):
+    fake = LoadFake(ohms=1000.0)
+    fake.track = track
+
+    def check():
+        if fake.out[1]:
+            raise RuntimeError("stop")
+
+    with pytest.raises(SupplyError, match=r"CH1 has been switched off \(confirmed\); CH2 reads off too"):
+        psu(fake).ramp(1, 4, 0.5, 2, check=check)
+
+
+@pytest.mark.parametrize("seconds", [3.5, 4.6, 30.7, 59.6])
+def test_a_soft_start_takes_fractional_seconds(clock, seconds):
+    result = psu(LoadFake(ohms=1000.0)).ramp(1, 4, 0.5, seconds)
+    assert result["completed"] and len(result["log"]) == int(seconds)
+
+
+def test_a_lost_reply_to_set_ocp_says_it_may_have_been_applied():
+    class Lost(FakeSupply):
+        def write(self, line):
+            super().write(line)
+            if line.startswith("CH1:OCP "):
+                raise NoReply("no reply from the supply")
+
+    fake = Lost()
+    with pytest.raises(SupplyError, match="it may have been applied: read it back"):
+        psu(fake).set_ocp(1, 3.0)
+    assert fake.ocp[1] == 3.0
+
+
+@BOTH
+@pytest.mark.parametrize("value", ["5 V", "abc", [5], {"v": 5}], ids=repr)
+def test_nothing_in_the_expected_values_refuses_a_switch_off(fake, version, value):
+    async def go():
+        async with client(version) as c:
+            for name in ("expect_volts", "expect_amps"):
+                fake.out[1] = True
+                r = await c.call_tool("spd_output", {"channel": 1, "on": False, name: value})
+                assert not r.is_error and not fake.out[1], r.content[0].text
+                assert f"{name} ignored" in r.content[0].text
+                fake.sent.clear()
+                r = await c.call_tool("spd_output", {"channel": 1, "on": True, name: value})
+                assert r.is_error and name in r.content[0].text and not fake.sent
+
+    asyncio.run(go())
+
+
+def test_a_closed_terminal_stops_the_servers_ramp(server):
+    server.request("tools/call", name="spd_ramp", arguments=RAMP)
+    server.wait_for("OUTP CH1,ON")
+    time.sleep(2.5)
+    server.p.send_signal(signal.SIGHUP)
+    assert server.p.wait(8) == 128 + signal.SIGHUP
+    assert [line for line in server.lines() if line.startswith("OUTP ")][-1].startswith("OUTP CH1,OFF")
+
+
+def test_an_undone_switch_on_whose_off_never_works_says_it_reads_on(clock):
+    class Stuck(DropsOff):
+        drop = 99
+
+        def write(self, line):
+            super().write(line)
+            if line == "OUTP CH1,ON":
+                self.sp[1][0] = 9.0
+
+    fake = Stuck(ohms=1000.0)
+    fake.sp[1] = [5.0, 0.1]
+    with pytest.raises(SupplyError, match="CH1 STILL READS ON after OFF was sent twice") as e:
+        psu(fake).output(1, True, expect_volts=5)
+    assert fake.out[1] and "has been" not in str(e.value)

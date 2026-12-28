@@ -211,9 +211,11 @@ setting cannot stop you switching off with these.
     combined output; in series mode each channel's own, since either
     channel's setting trips the series output).
   - If confirmation fails, or a setpoint now breaks a limit or no longer
-    matches the expected value, **`OFF` is sent**, and the error says whether
-    sending it also failed. This also covers a switch-on whose own command could
-    not be confirmed: it may have been carried out anyway. Where the output
+    matches the expected value, **`OFF` is sent** to CH1 or CH2, read back, and
+    sent once more if the output still reads on. The error says whether it reads
+    off, still reads on, or could not be read.
+    This also covers a switch-on whose own command could not be confirmed: it
+    may have been carried out anyway. Where the output
     reads off with its CC flag set, the error says that over-current protection
     cut it. In series mode, with either channel's setting able to trip, naming
     the trip is a best effort: the status recorded after series trips had both CC
@@ -263,9 +265,8 @@ setting cannot stop you switching off with these.
   - A stop or an error during the ramp switches the output off and reads it
     back (both outputs in series or parallel). If it cannot be read back as
     off, the call is an error that says so: it could not be read, or it still
-    reads on. During the steps, Ctrl-C and a cancelled call send OFF without
-    waiting for confirmation (Ctrl-C during the switch-on inside the ramp reads
-    it back, as under **Switching on**).
+    reads on. Ctrl-C and a cancelled call read it back and send it again in the
+    same way, though no reply reports the outcome.
   - An error that leaves a soft start means the ramp did not complete. If it
     completes and only reading the setpoints back fails, the result is a
     success with a warning that the output is ON at the target. A completed
@@ -276,8 +277,9 @@ setting cannot stop you switching off with these.
     command takes ~2 s. It stops, and switches off, if it is still running
     10 s after its planned end (the last step is not stopped for lateness).
   - **Through MCP** a running soft start stops, and its output is switched off,
-    when the call is cancelled, the client disconnects, the server gets SIGTERM
-    or SIGINT, `spd_all_off` is called, or `spd_output` or `spd_timer` with `on`
+    when the call is cancelled, the client disconnects, the server gets SIGTERM,
+    SIGINT or SIGHUP (a closed terminal), `spd_all_off` is called, or
+    `spd_output` or `spd_timer` with `on`
     false is called for the ramp's channel (either of CH1 and CH2 in series or
     parallel mode; CH3 does not count). What a real client sends when you press
     Esc or quit it is not verified: `spd_all_off` is the way to stop a ramp.
@@ -487,7 +489,7 @@ opens a new one, retrying for a few seconds.
 - **The host.** These are host-side checks. If the computer or connection fails
   while an output is on, the output stays on. The supply has no remote
   watchdog. SIGKILL and a crash cannot be handled, so even a ramp's output can
-  stay on. On SIGTERM or SIGINT the MCP server waits at most 5 s for the call
+  stay on. On SIGTERM, SIGINT or SIGHUP the MCP server waits at most 5 s for the call
   that holds the supply, so a supply that has stopped answering can leave the
   output on, and a switch-off still waiting for the supply at shutdown may not
   run. The server does not switch off outputs that were on before.

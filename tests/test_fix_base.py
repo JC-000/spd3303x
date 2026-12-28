@@ -57,7 +57,7 @@ def count_calls(clock):
 
 def test_check_stops_before_anything_is_sent(clock):
     fake = LoadFake()
-    with pytest.raises(SupplyError, match="^soft start not started: x; nothing was sent$"):
+    with pytest.raises(SupplyError, match="^soft start not started: x; nothing was changed on the supply$"):
         short_ramp(psu(fake), StopOnCall(1))
     assert not writes(fake)
 

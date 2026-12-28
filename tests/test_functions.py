@@ -263,7 +263,7 @@ def test_switch_on_whose_confirmation_fails_is_switched_off(fake):
         if line == "*OPC?" and fake.sent[-2] == "OUTP CH1,ON":
             fake._reply = None  # processed, but the confirmation is lost
     fake.write = write
-    with pytest.raises(SupplyError, match="OFF has been sent"):
+    with pytest.raises(SupplyError, match=r"has been switched off \(confirmed\)"):
         p.output(1, True)
     assert not fake.out[1] and fake.sent.count("OUTP CH1,OFF") >= 1
 

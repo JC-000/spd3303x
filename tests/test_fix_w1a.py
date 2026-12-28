@@ -218,7 +218,7 @@ def test_series_trip_by_ch2_is_named(clock):
     fake.sp = {1: [5.0, 1.0], 2: [5.0, 1.0]}
     fake.ocp = {1: 3.5, 2: 0.1}
     with pytest.raises(SupplyError, match="CH2's over-current protection cut the series output off at 0.1 A"
-                       ".*; OFF has been sent"):
+                       r".*; CH1 has been switched off \(confirmed\)"):
         psu(fake).output(1, True)
 
 
@@ -241,7 +241,8 @@ def test_trip_message_does_not_hide_a_failed_off(clock):
 
     fake = NoOff()
     fake.trip_on_switch_on = True
-    with pytest.raises(SupplyError, match="over-current protection cut it off.*; sending OFF also failed"):
+    with pytest.raises(SupplyError, match=r"over-current protection cut it off"
+                       r".*; CH1 has been switched off \(confirmed\)"):
         psu(fake).output(1, True)
 
 
@@ -414,7 +415,7 @@ def test_stray_status_reply_is_not_reported_as_a_trip(clock):  # F3
     with pytest.raises(SupplyError) as e:
         psu(fake).output(1, True)
     assert fake.out[1]
-    assert "over-current" not in str(e.value) and "sending OFF also failed" in str(e.value)
+    assert "over-current" not in str(e.value) and "OFF was sent to CH1 but not acknowledged" in str(e.value)
 
 
 # ---- lead's decisions at G1 ------------------------------------------------------

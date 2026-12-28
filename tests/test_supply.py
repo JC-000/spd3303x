@@ -402,7 +402,7 @@ def test_failed_on_is_rolled_back(fake):
         if line == "SYST:STAT?" and fake.out[1]:
             fake._reply = None  # status goes silent once the output is on
     fake.write = write
-    with pytest.raises(SupplyError, match="OFF has been sent"):
+    with pytest.raises(SupplyError, match=r"has been switched off \(confirmed\)"):
         p.output(1, True)
     assert not fake.out[1]
 
