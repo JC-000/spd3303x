@@ -39,6 +39,14 @@ OFF_LINE = re.compile(r"OUTP CH[123],OFF|TIME CH[12],OFF")
 _OFF_CONFIRM = ("*OPC?", "SYST:STAT?")
 
 
+def _is_number(text: str) -> bool:
+    try:
+        float(text)
+    except ValueError:
+        return False
+    return True
+
+
 class TransportError(Exception):
     """The supply could not be reached, or did not answer in time."""
 
@@ -470,7 +478,9 @@ class TcpTransport(Transport):
             self._drop()  # its reply must not be read as another's
             raise
         parts = [p.strip() for p in reply.split(",")]
-        if len(parts) < 4 or not all(parts[:4]):  # truncated, or the answer to something else
+        # truncated, or the answer to something else: an error-queue line has four
+        # fields too, but starts with its number
+        if len(parts) != 4 or not all(parts) or _is_number(parts[0]):
             self._drop()
             self._silent = f"the identity check *IDN? replied {reply!r}, which is not an identity"
             return

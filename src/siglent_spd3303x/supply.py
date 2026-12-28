@@ -1224,19 +1224,43 @@ class SPD3303X:
                     [self.timer_steps(c) for c in (1, 2)])
 
         def off_ch1_ch2() -> str:  # not all_off: CH3 may be powering something
-            acked = False
+            acked = left = False  # left: CH2's OFF may have left this computer
+            wrong: WrongUnit | None = None
+
+            def off_ch2() -> None:
+                nonlocal acked, left, wrong
+                for _ in range(2):
+                    try:
+                        self.write("OUTP CH2,OFF")
+                        acked = left = True
+                        return
+                    except WrongUnit as e:
+                        wrong = e
+                        return
+                    except NotSent:
+                        pass
+                    except Exception:
+                        left = True
+
             for _ in range(2):  # again only if one still reads on
                 # The helper sends OFF to CH1 only, and reads both back.
-                acked = self._try_write("OUTP CH2,OFF", attempts=2) or acked
+                off_ch2()
                 state, text = self._off_and_confirm(1, True)
                 if state != "on":
                     break
+            unsent = text.startswith("OFF was NOT sent")  # CH1's: another unit answers
+            if unsent and wrong and not left:
+                return (f"nothing was sent to switch off: OFF was NOT sent to CH1 or CH2, check the front "
+                        f"panel; {wrong}")
             if state == "off":
-                text = "CH1 and CH2 have been switched off (confirmed)"
+                warning = self.transport.identity_warning
+                text = "CH1 and CH2 have been switched off (confirmed)" + (f"; {warning}" if warning else "")
             elif state == "unconfirmed":
                 text += ("; OFF for CH2 was acknowledged" if acked else
-                         "; OFF for CH2 was not acknowledged and may not have got there")
-            return ("as a precaution OFF was sent to CH1 and CH2 (not CH3, which a recall does not change): "
+                         "; OFF for CH2 was not acknowledged and may not have got there" if left else
+                         "; OFF was not sent to CH2")
+            tried = "was attempted on" if unsent else "was sent to"
+            return (f"as a precaution OFF {tried} CH1 and CH2 (not CH3, which a recall does not change): "
                     + text)
 
         held = contents()
@@ -1260,10 +1284,10 @@ class SPD3303X:
         if st.any_output_on:
             switched = f"recalling memory {slot} switched an output on"
             try:
-                self.all_off()
+                warning = self.all_off().get("warning")
             except Exception as e:
                 raise SupplyError(f"{switched}; {e}") from e
-            raise SupplyError(f"{switched}; all outputs are now off")
+            raise SupplyError(f"{switched}; all outputs are now off" + (f"; {warning}" if warning else ""))
         setpoints, ocps, _ = after
         sp = {f"CH{c}": dict(zip(("set_volts", "set_amps"), setpoints[c - 1])) for c in (1, 2)}
         ocp = {f"CH{c}": ocps[c - 1] for c in (1, 2)}

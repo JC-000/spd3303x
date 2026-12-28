@@ -197,7 +197,9 @@ or batches and chooses again each time, so one result can mix links.
   | a whole identity naming another model or serial | refused | refused |
   | no reply, or not a whole identity (cut short, a stale reply, an empty field) | sent, and the result says the identity could not be confirmed | refused |
 
-  A whole identity is maker, model, serial and version, all non-empty. A switch-off
+  A whole identity is exactly four comma-separated fields, maker, model, serial
+  and version, all non-empty, with a maker that is not a number (an error-queue
+  line starts with one). A switch-off
   is all off, output off, timer off, and the clean-up OFF after a failed
   switch-on or a stopped soft start, with the status reads that confirm it. A
   unit found to be another one stays refused for the rest of the call. An
@@ -537,7 +539,7 @@ opens a new one, retrying for a few seconds.
 - **The host.** These are host-side checks. If the computer or connection fails
   while an output is on, the output stays on. The supply has no remote
   watchdog. SIGKILL and a crash cannot be handled, so even a ramp's output can
-  stay on. On SIGTERM, SIGINT or SIGHUP the MCP server waits at most 5 s for the call
+  stay on. On SIGTERM, SIGINT or SIGHUP the MCP server waits at most 12 s for the call
   that holds the supply, so a supply that has stopped answering can leave the
   output on, and a switch-off still waiting for the supply at shutdown may not
   run. The server does not switch off outputs that were on before.

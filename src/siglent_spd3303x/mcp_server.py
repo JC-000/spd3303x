@@ -47,7 +47,7 @@ from pydantic import BaseModel, BeforeValidator, Field, TypeAdapter, ValidationE
 from .firmware import FirmwareCheckError, compare, fetch_page
 from .supply import (HW_MAX_AMPS, HW_MAX_VOLTS, OCP_OFF_AMPS, SPD3303X, TIMER_MAX_S, Limits, LimitError,
                      SupplyError, connect, summarize)
-from .transport import TransportError, choose_link
+from .transport import REPLY_TIMEOUT_S, TransportError, choose_link
 
 # How long an approval prompt can be answered, on either protocol.
 APPROVAL_TTL_S = 3600
@@ -136,7 +136,11 @@ _off_limiter = anyio.CapacityLimiter(math.inf)
 # but a switch-off. Tools that do not go through _run are not held back.
 _stopping = threading.Event()
 _stop_seen = False  # tested before _stopping.set(), which a second signal must not re-enter
-STOP_WAIT_S = 5.0  # how long the exit waits for the call that holds the supply
+# How long the exit waits for the call that holds the supply. A soft start on a
+# LAN link that has dropped, with a silent *IDN?, sends OFF only after that reply
+# timeout, and before it may still be waiting one out for the step in flight;
+# 2 s more covers the 0.3 s reconnect pauses and the OFF itself.
+STOP_WAIT_S = 2 * REPLY_TIMEOUT_S + 2.0
 
 
 def _effective_limits() -> Limits:
