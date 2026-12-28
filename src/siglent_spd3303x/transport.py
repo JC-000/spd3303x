@@ -322,7 +322,8 @@ class TcpTransport(Transport):
     With `identify`, the first exchange on every connection (the first one, and
     each re-opened after a drop) is *IDN?, and it decides what is sent:
 
-    - an SPD3303X (with `serial`, that unit): everything;
+    - an SPD3303X (with `serial`, that unit; without, the one identified first
+      on this transport): everything;
     - an identity naming another model or serial: nothing, switch-offs
       included, for the rest of the session (WrongUnit);
     - no reply, or one that is not an identity: switch-offs only (OFF lines,
@@ -338,6 +339,7 @@ class TcpTransport(Transport):
         self.timeout = timeout
         self._addr = (host, port)
         self._serial = serial
+        self._seen: str | None = None  # with no serial configured: the first one identified
         self._identify_wanted = identify
         self._identified = not identify
         self._silent: str | None = None  # why the last *IDN? did not confirm the unit
@@ -478,7 +480,12 @@ class TcpTransport(Transport):
         elif self._serial and serial != self._serial:
             found = (f"found an {model} with serial {serial!r}, not the configured serial {self._serial!r} "
                      "(if that is the supply you mean, correct SPD3303X_SERIAL or --serial)")
+        elif self._seen and serial != self._seen:
+            found = (f"found an {model} with serial {serial!r}, not the serial {self._seen!r} identified "
+                     "earlier: the unit changed during the session")
         else:
+            if not self._serial:
+                self._seen = serial
             self._identified, self._silent = True, None
             return
         self._identified = False
@@ -543,8 +550,8 @@ def choose_link(host: str | None = None, serial: str | None = None,
     if transport is None and env_mode is not None and env_mode not in TRANSPORT_MODES:
         raise SettingsError(f"$SPD3303X_TRANSPORT must be one of {valid}, not {env_mode!r}")
     if host and transport == "usb":
-        raise SettingsError("contradictory settings: the transport is usb and a LAN host is also given. "
-                            "Drop --transport or --host")
+        raise SettingsError(f"contradictory settings: --transport usb with --host {host!r}. "
+                            "Drop one of them")
     host = (host or "").strip() or None
     serial = (serial or "").strip() or None
     env_serial = os.environ.get("SPD3303X_SERIAL", "").strip() or None

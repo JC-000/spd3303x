@@ -376,3 +376,51 @@ def test_a_device_whose_strings_are_not_implemented_does_not_break_the_listing(m
 
     monkeypatch.setattr(usb.core, "find", lambda find_all=False, **_: [Odd()])
     assert [d.serial for d in T.list_usb()] == [""]
+
+
+# ---- follow-up --------------------------------------------------------------
+
+def test_after_an_unconfirmed_switch_off_other_commands_are_still_refused(unit):
+    unit.idn = None
+    unit.supply.out[1] = unit.supply.out[2] = False
+    with quick() as psu:
+        psu.output(1, False)
+        for call in (lambda: psu.set_channel(1, 1), lambda: psu.output(1, True), psu.status):
+            with pytest.raises((T.TransportError, SupplyError), match="identity could not be confirmed"):
+                call()
+        assert commands(unit) == ["SYST:STAT?", "OUTP CH1,OFF", "SYST:STAT?"]
+        unit.idn = GOOD
+        psu.set_channel(1, 1)
+    assert unit.supply.sp[1][0] == 1
+
+
+def test_without_a_serial_the_unit_may_not_change_during_a_session(lan, settings, monkeypatch):
+    settings(host=lan.host)
+    after = drop_on(lan, monkeypatch, "CH1:VOLT 1.000", OTHER)
+    with quick() as psu:
+        with pytest.raises(SupplyError):
+            psu.set_channel(1, 1, 0.1)
+        with pytest.raises(T.WrongUnit, match=f"'UNIT-B', not the serial '{SERIAL}'.*changed during the session"):
+            psu.set_channel(1, 2, 0.2)
+        for call in (lambda: psu.output(1, False), psu.all_off):
+            with pytest.raises(SupplyError, match="changed during the session"):
+                call()
+    assert set(after) == {"*OPC?", "*IDN?"}
+    with quick() as psu:  # a new session takes what it finds
+        psu.status()
+
+
+@pytest.mark.parametrize("argv, env, parts", [
+    (["alloff"], {"host": "192.0.2.1:99999"}, ["SPD3303X_HOST", "192.0.2.1:99999"]),
+    (["off", "1"], {"serial": "UNIT A", "host": "192.0.2.1"}, ["SPD3303X_SERIAL", "UNIT A"]),
+    (["alloff"], {"transport": "wifi"}, ["SPD3303X_TRANSPORT", "wifi"]),
+    (["--transport", "usb", "--host", "192.0.2.1", "alloff"], {}, ["--host", "192.0.2.1", "usb"]),
+    (["--transport", "lan", "alloff"], {}, ["SPD3303X_HOST", "lan"]),
+])
+def test_a_usage_error_names_the_setting_and_its_value(no_usb_listing, settings, capsys, argv, env, parts):
+    settings(**env)
+    with pytest.raises(SystemExit) as e:
+        cli.main(argv)
+    assert e.value.code == 2
+    message = capsys.readouterr().err.split("error: ", 1)[1]
+    assert all(part in message for part in parts), message

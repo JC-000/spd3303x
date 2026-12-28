@@ -205,7 +205,9 @@ or batches and chooses again each time, so one result can mix links.
   a switch-off does not ask a second time, so a silent `*IDN?` delays it by one
   reply timeout (5 s). Python code that builds `TcpTransport` itself gets no
   check.
-- **Without a serial** any SPD3303X is accepted, also on a re-opened connection.
+- **Without a serial** the first SPD3303X identified in a session is the one:
+  if a re-opened connection names another serial, everything is refused, as
+  above.
 - **Approvals** are kept across a change of link: with a serial set, both links
   are the same confirmed unit.
 - **Settings are checked at once.** Spaces around `SPD3303X_HOST` and
