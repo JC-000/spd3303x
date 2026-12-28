@@ -39,7 +39,12 @@ On a network with DHCP:
 ```sh
 spd3303x lan --dhcp on
 spd3303x lan            # wait for an address; a DHCP reservation keeps it stable
+SPD3303X_HOST=<that address> spd3303x idn
 ```
+
+On the unit tested, the lease was there within a few seconds: the reply to
+`lan --dhcp on` already showed the address, mask and gateway from the DHCP
+server, and the supply answered a ping and `idn` over LAN straight away.
 
 On a direct cable to a computer, there is no DHCP. Use a link-local address in
 the range the computer gives itself (169.254.0.0/16):
@@ -51,4 +56,7 @@ SPD3303X_HOST=169.254.100.10 spd3303x idn
 ```
 
 Remember to switch DHCP back on before moving the supply to a network with a
-DHCP server. The supply keeps these settings through a power cycle.
+DHCP server. The supply keeps these settings through a power cycle. A supply
+moved to such a network with DHCP still off keeps its fixed address: the link
+comes up, but a computer on the network's own range gets "host is down" or a
+timeout. Switch DHCP on over USB, as above.
