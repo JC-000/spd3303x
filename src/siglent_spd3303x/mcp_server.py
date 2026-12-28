@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Annotated, Callable, Literal
 
 import anyio
@@ -275,17 +275,20 @@ def _check_expected(expect_volts: float | None, expect_amps: float | None) -> No
 
 
 @contextmanager
-def supply(limits: Limits | None = None, once: dict | None = None, wait_s: float = 20):
+def supply(limits: Limits | None = None, once: dict | None = None, wait_s: float = 20,
+           off: bool = False):
     """Open the supply with the effective limits (cap plus approvals), or the
     given ones. `once` raises the limits for this call only. A LimitError that
     an approval could resolve passes through for _with_approval; every other
-    error becomes a ToolError."""
+    error becomes a ToolError. `off`: the call is a switch-off, so its status
+    reads are allowed to a LAN unit whose identity cannot be confirmed."""
     # A timeout, so that a call stuck on the hardware cannot block the server forever.
     if not _lock.acquire(timeout=wait_s):
         raise ToolError("the supply is busy with another tool call; try again")
     try:
         base = limits or Limits.from_env()  # parse first: a bad setting must not leave it locked
-        with connect(limits=base, lock_timeout=max(10.0, wait_s)) as psu:
+        with connect(limits=base, lock_timeout=max(10.0, wait_s)) as psu, \
+                (psu.transport.switching_off() if off else nullcontext()):
             known = _expire_overrides(psu)
             if limits is None:
                 # approvals that may have ended do not count for this call
@@ -340,7 +343,7 @@ def _run(action: Callable[[SPD3303X], dict], once: dict | None = None, epoch: in
     request was made, or when it last asked the user something. `cancellable`:
     do not run the action if the request has been cancelled or the server is
     shutting down; False for a switch-off, which still runs."""
-    with supply(once=once, wait_s=wait_s) as psu:
+    with supply(once=once, wait_s=wait_s, off=not cancellable) as psu:
         if epoch is not None and epoch != _epoch:  # under _lock: no gap before the action
             raise _cancelled()
         if cancellable:
@@ -801,8 +804,10 @@ async def _switch_off(channel: int, action: Callable[[SPD3303X], dict]) -> dict:
         if channel == 2 and _ramps_stopped_by_off != stopped:
             st = psu.status()
             if st.tracking in ("series", "parallel") and not st.any_output_on:
-                return {"channel": "CH2", "output": False, "confirmed": True,
-                        "note": f"{st.tracking} mode: the soft start was stopped, and CH1 and CH2 read off"}
+                note = f"{st.tracking} mode: the soft start was stopped, and CH1 and CH2 read off"
+                if psu.transport.identity_warning:
+                    note += f"; {psu.transport.identity_warning}"
+                return {"channel": "CH2", "output": False, "confirmed": True, "note": note}
         return action(psu)
 
     return await anyio.to_thread.run_sync(_run, run, None, None, False, OFF_WAIT_S, limiter=_off_limiter)
@@ -833,7 +838,10 @@ async def spd_output(channel: AnyChannel, on: bool, ctx: Context,
     also stops a spd_ramp running on it (in series or parallel mode, from
     either channel). Another channel's switch-off waits for a running ramp to
     end; spd_all_off does not. Switching off a channel whose timer is running
-    only pauses the program, and the reply says so. With on false, expect_volts
+    only pauses the program, and the reply says so. Over a LAN link where the
+    unit's identity cannot be confirmed, a switch-off is still sent and the
+    reply says so; if another unit answers there, nothing is sent and the call
+    fails. With on false, expect_volts
     and expect_amps are ignored, whatever their value, and the reply says so."""
     if not on:
         result = await _switch_off(channel, lambda psu: psu.output(channel, False))
@@ -920,7 +928,10 @@ def spd_all_off() -> dict:
     for the supply that would set a setpoint or OCP, switch on, store a timer
     step, start a timer or soft start, recall a memory or change the tracking
     mode are cancelled. Waiting spd_save, spd_display, spd_lan_config and
-    read-only calls still run. Over a LAN connection that cannot be reached it
+    read-only calls still run. Over a LAN link where the unit's identity cannot
+    be confirmed (no usable reply to *IDN?), OFF is sent all the same and the
+    reply says so; if another unit answers there, nothing is sent and the call
+    fails. Over a LAN connection that cannot be reached it
     gives up after about 30 s (about a minute if the supply accepts connections
     but does not answer; with an approval in force about 45 s and 80 s) and
     says to use another connection or the front panel."""
@@ -929,7 +940,7 @@ def spd_all_off() -> dict:
     try:
         # turning off needs no limits, so a bad setting cannot block it; wait
         # longer than other calls for one in progress (a LAN reconnect) to end
-        with supply(Limits(), wait_s=OFF_WAIT_S) as psu:
+        with supply(Limits(), wait_s=OFF_WAIT_S, off=True) as psu:
             try:
                 result = psu.all_off()
             finally:

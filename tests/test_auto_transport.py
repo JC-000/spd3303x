@@ -329,7 +329,7 @@ def test_without_a_serial_any_unit_of_the_family_is_accepted(lan, settings):
 
 WRONG = [
     (f"Siglent Technologies,SPD1168X,{SERIAL},1.01", "not an SPD3303X.*SPD1168X"),
-    ("hello", "not an SPD3303X.*hello"),
+    ("Acme,hello,X,1", "not an SPD3303X.*hello"),
     ("Siglent Technologies,SPD3303X,UNIT-B,1.01", "serial 'UNIT-B', not the configured serial 'UNIT-A'"),
 ]
 

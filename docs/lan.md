@@ -92,9 +92,16 @@ serial is listed on USB, and the LAN address otherwise. `spd3303x status` and
 
 ### The identity check
 
-On every LAN connection by the CLI, the MCP server or `connect()`, the first
-query is `*IDN?`. The reply must name an SPD3303X (the X-E included), with the
-configured serial if there is one. Otherwise the call fails, saying what was
-found, and nothing else is sent: no setpoint, no switch-on and no switch-off.
-If the address now belongs to another device, fix the reservation or
-`SPD3303X_HOST`, and switch off over USB or at the front panel.
+On every LAN connection by the CLI, the MCP server or `connect()`, including one
+re-opened after a lost reply, the connection check (`*OPC?`) is followed by
+`*IDN?`. The reply must name an SPD3303X (the X-E included), with the
+configured serial if there is one.
+
+- A reply naming another model or serial: the call fails, saying what was found,
+  and nothing else is sent, switch-offs included. If the address now belongs to
+  another device, fix the reservation or `SPD3303X_HOST`, and switch off over
+  USB or at the front panel.
+- No reply, or one that is not a whole identity: switch-offs are still sent, and
+  their result says the identity could not be confirmed. Everything else fails.
+
+The full rules are in [safety.md](safety.md#which-link-and-which-supply).

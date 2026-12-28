@@ -7,6 +7,8 @@ setpoint, so every change here is validated before it is sent and read back
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import ipaddress
 import math
 import os
@@ -16,7 +18,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, Literal
 
 from .firmware import split_firmware
-from .transport import NoReply, Transport, Unreachable
+from .transport import OFF_LINE, NoReply, NotSent, Transport, Unreachable, WrongUnit
 
 HW_MAX_VOLTS = 32.0
 HW_MAX_AMPS = 3.2
@@ -341,6 +343,24 @@ def _channel(ch: int, allowed: tuple[int, ...] = (1, 2)) -> int:
     return ch
 
 
+def _switch_off_call(method):
+    """Run a switch-off inside transport.switching_off()."""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.transport.switching_off():
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
+def _off_when_not_on(method):
+    """For methods taking (ch, on, ...): with on false it is a switch-off."""
+    @functools.wraps(method)
+    def wrapper(self, ch, on, *args, **kwargs):
+        with contextlib.nullcontext() if on else self.transport.switching_off():
+            return method(self, ch, on, *args, **kwargs)
+    return wrapper
+
+
 class _RampStop(Exception):
     """A soft start's stop check raised: stop, as opposed to a failure."""
 
@@ -373,8 +393,9 @@ class SPD3303X:
         milliseconds. While 'Over current protect!' is on screen each write
         takes ~2 s, and without this wait they pile up and a later query
         times out behind them (verified)."""
-        self.transport.write(cmd)
-        reply = self.transport.query("*OPC?")
+        with self.transport.switching_off() if OFF_LINE.fullmatch(cmd) else contextlib.nullcontext():
+            self.transport.write(cmd)
+            reply = self.transport.query("*OPC?")
         if reply.strip() != "1":
             raise SupplyError(f"*OPC? after {cmd!r} returned {reply!r}")
         time.sleep(self.settle_s)
@@ -394,6 +415,7 @@ class SPD3303X:
                     problems.append(f"{cmd}: {e}")
         return False
 
+    @_switch_off_call
     def _off_and_confirm(self, ch: int, coupled: bool = False, timer: bool = False) -> tuple[str, str]:
         """Switch CH1/CH2 off on a clean-up path and say what is known: ("off" |
         "unconfirmed" | "on", text). Only "off" was read back as off. Both
@@ -405,19 +427,22 @@ class SPD3303X:
         failed connection (15.3 s; 27.3 s at most). Lost replies are waited out:
         about 36 s at most (57 s with `timer`), and only a LAN link that keeps
         failing and recovering can stretch that (to about 200 s, 330 s)."""
-        acked = off = gone = False
+        acked = off = gone = left = False  # left: an OFF may have left this computer
+        refused: WrongUnit | None = None
         sends = 0  # rounds of OFF that were sent in full
         reading: list[str] = []  # what read on, at the last status that showed something on
 
         def write(cmd: str) -> bool:  # two attempts, one if the supply is unreachable
+            nonlocal left
             for _ in range(2):
                 try:
                     self.write(cmd)
+                    left = True
                     return True
-                except Unreachable:
+                except (Unreachable, WrongUnit):
                     raise
                 except Exception:
-                    pass
+                    left = True
             return False
 
         def send() -> bool:
@@ -437,7 +462,7 @@ class SPD3303X:
                         reading[:] = on
                     elif st.tracking in _TRACK_CODE:
                         return True
-                except Unreachable:
+                except (Unreachable, WrongUnit):
                     raise
                 except Exception:
                     pass  # no trustworthy status from this read
@@ -454,13 +479,22 @@ class SPD3303X:
                     break
         except Unreachable:
             gone = True
+        except WrongUnit as e:
+            refused = e
         lost = "; the supply could not be reached" if gone else ""
+        if refused:
+            lost = f"; {refused}"
+        warning = self.transport.identity_warning
+        unsure = f"; {warning}" if warning else ""
+        lost += unsure
         if off:
-            return "off", f"CH{ch} has been switched off (confirmed)"
+            return "off", f"CH{ch} has been switched off (confirmed){unsure}"
         if reading:  # a failed read does not undo "on"
             what = " and ".join(f"{name} STILL READS ON" for name in reading)
             return "on", (f"{what} after OFF was sent {'twice' if sends == 2 else 'once'}: switch "
                           f"{'it' if len(reading) == 1 else 'them'} off at the front panel{lost}")
+        if refused and not left:
+            return "unconfirmed", f"OFF was NOT sent to CH{ch}: check the front panel{lost}"
         if gone and not sends:
             lost += ", so OFF may not have got there"
         sent = (f"OFF was acknowledged for CH{ch}, but" if acked
@@ -535,6 +569,8 @@ class SPD3303X:
                 silent = silent + 1 if isinstance(e, NoReply) else 0
                 if isinstance(e, Unreachable):
                     stopped = "the supply could not be reached"
+                elif isinstance(e, NotSent):  # each further read would ask *IDN? again
+                    stopped = "the unit's identity is not confirmed"
                 elif silent == 2:
                     stopped = "two reads in a row went unanswered"
                 return None
@@ -544,8 +580,8 @@ class SPD3303X:
         def number(ch: int, field_name: str, cmd: str) -> float | None:
             return read(f"CH{ch} {field_name}", lambda: self._float(cmd))
 
-        out = {"link": self.link(), "tracking": st.tracking, "status_raw": f"0x{st.raw:x}", "selected": read("selected", self.selected),
-               "channels": {}}
+        out = {"link": self.link(), "tracking": st.tracking, "status_raw": f"0x{st.raw:x}",
+               "selected": read("selected", self.selected), "channels": {}}
         for ch in (1, 2):
             cs = st.channel(ch)
             out["channels"][f"CH{ch}"] = {
@@ -713,6 +749,7 @@ class SPD3303X:
                                   f"{self.confirm_s:g} s after switching it {'on' if on else 'off'}")
             time.sleep(0.1)
 
+    @_off_when_not_on
     def output(self, ch: int, on: bool, expect_volts: float | None = None,
                expect_amps: float | None = None) -> dict:
         """Switch an output on or off and confirm it from SYST:STAT? (CH3 cannot
@@ -735,7 +772,7 @@ class SPD3303X:
         # two attempts; (acknowledged, what is known). A switch-off that was asked
         # for (`requested`) gives up at once on a supply that cannot be reached.
         def send_off(requested: bool = False) -> tuple[bool, str]:
-            sent, cause = False, None
+            sent, cause, left = False, None, False  # left: it may have left this computer
             for _ in range(2):
                 try:
                     self.write(f"OUTP CH{ch},OFF")
@@ -750,7 +787,10 @@ class SPD3303X:
                                           f"and {what} ({e}). CH{ch} may still be on: {where}") from e
                     # these two come after the command left; others may come before
                     sent = sent or isinstance(e, (NoReply, SupplyError))
+                    left = left or not isinstance(e, NotSent)
                     cause = e
+            if not sent and not left:
+                return False, f"not sent ({cause})"
             if not sent:
                 return False, f"not acknowledged and may not have been sent ({cause})"
             # CH1/CH2's message already carries what the confirming read said; CH3 has none
@@ -769,15 +809,21 @@ class SPD3303X:
                     _, sent = send_off()
                     if not isinstance(e, Exception):
                         raise
+                    if isinstance(e, NotSent):
+                        raise SupplyError(f"switching CH3 on failed: ON was not sent ({e}). The OFF sent "
+                                          f"after it was {sent}") from e
                     raise SupplyError(f"switching CH3 on could not be confirmed ({e}). CH3 may be on: "
                                       f"check its indicator. OFF was {sent}") from e
             else:
                 acked, sent = send_off(requested=True)
                 if not acked:
+                    warning = self.transport.identity_warning
                     raise SupplyError(f"switching CH3 off failed: OFF was {sent}. CH3 may still be on: "
-                                      "check its indicator")
-            return {"channel": "CH3", "output": on, "confirmed": False,
-                    "note": "CH3 has no remote status; its level is the front-panel 2.5/3.3/5 V switch"}
+                                      "check its indicator" + (f"; {warning}" if warning else ""))
+            note = "CH3 has no remote status; its level is the front-panel 2.5/3.3/5 V switch"
+            if not on and self.transport.identity_warning:
+                note += f"; {self.transport.identity_warning}"
+            return {"channel": "CH3", "output": on, "confirmed": False, "note": note}
         st = None
         try:
             st = self.status()
@@ -857,8 +903,10 @@ class SPD3303X:
                 if failure is not None:
                     if acked:
                         sent = "acknowledged by the supply"
+                    warning = self.transport.identity_warning
                     raise SupplyError(f"switching CH{ch} off could not be confirmed ({failure}); OFF was "
-                                      f"{sent}; its state is unknown: check the front panel") from failure
+                                      f"{sent}; its state is unknown: check the front panel"
+                                      + (f"; {warning}" if warning else "")) from failure
             notes = []
             if coupled:
                 notes.append(f"{st.tracking} mode: CH1 and CH2 switch together")
@@ -868,9 +916,12 @@ class SPD3303X:
                 notes += [f"CH{c}'s timer program is paused, not stopped: switching the output on again "
                           "resumes it. Stop it with timer off or all off"
                           for c in ((1, 2) if coupled else (ch,)) if st.channel(c).timer]
+            if not on and self.transport.identity_warning:
+                notes.append(self.transport.identity_warning)
             note = {"note": "; ".join(notes)} if notes else {}
             try:
-                set_v, set_a = self.setpoints(ch)
+                # not asked of an unconfirmed unit: it would only be refused, after another *IDN? wait
+                set_v, set_a = (None, None) if self.transport.identity_unknown else self.setpoints(ch)
                 if on:
                     ocp = self.ocp(1 if coupled else ch)
                     if ocp < set_a - 1e-9:
@@ -1002,6 +1053,7 @@ class SPD3303X:
                 over.check(lambda c=c: self._check_timer_steps(c, tracking=st.tracking))
         over.done()
 
+    @_switch_off_call
     def all_off(self) -> dict:
         """Switch every output off; CH1/CH2 are confirmed, CH3 is sent blind.
         Every command is sent even if an earlier one fails, and an OFF that was
@@ -1114,9 +1166,13 @@ class SPD3303X:
                     else:
                         names += ["CH1", "CH2"] if coupled and chan == "CH1" else [chan]
                 never = f". OFF was never acknowledged for: {', '.join(names)}"
+            if self.transport.identity_warning:
+                where += f" Also, {self.transport.identity_warning}."
             raise SupplyError("switching everything off was attempted, but: " + "; ".join(problems.values())
                               + never + ". Check the front panel." + where)
-        return {"ch1": False, "ch2": False, "ch3": "sent (unconfirmable)", "status": st.to_dict()}
+        warning = self.transport.identity_warning
+        return {"ch1": False, "ch2": False, "ch3": "sent (unconfirmable)", "status": st.to_dict(),
+                **({"warning": warning} if warning else {})}
 
     # ---- modes and memories ---------------------------------------------
 
@@ -1548,6 +1604,7 @@ class SPD3303X:
         return {**stored, **({"errors": other} if other else {}),
                 **({"earlier_errors": earlier} if earlier else {})}
 
+    @_off_when_not_on
     def timer(self, ch: int, on: bool) -> dict:
         """Start or stop a channel's timer program. Starting it switches the
         output on by itself, so every step is checked against the limits first.

@@ -175,7 +175,10 @@ This is a speed bump, not a lock: see [below](#what-this-does-not-protect-agains
 ## Which link, and which supply
 
 Each CLI command and each MCP tool call opens the supply over one link, chosen
-then ([README](../README.md#connecting)), and stays on it.
+then ([README](../README.md#connecting)), and stays on it. The exception is a
+long series of readings (`spd_measure` with an interval, CLI `measure` with an
+interval or more than 100 readings), which reopens the supply between readings
+or batches and chooses again each time, so one result can mix links.
 
 - **Switching between USB and LAN by itself needs a serial.** Only with both
   `SPD3303X_HOST` and `SPD3303X_SERIAL` does the choice depend on what is on
@@ -184,18 +187,34 @@ then ([README](../README.md#connecting)), and stays on it.
 - **No fallback.** A failure to list USB, to open a listed supply, or of the
   link part-way, fails the call. The other link is not tried, for switching off
   either. A later call chooses again.
-- **Identity check on the LAN.** Before anything else but the connection check,
-  `*IDN?` must name an SPD3303X, with the serial if one is set. Otherwise the
-  call fails and nothing else is sent, switch-offs included: switch off over
-  USB or at the front panel. A `*IDN?` that gets no reply also sends nothing
-  else. It is checked once per call: a connection re-opened during the call is
-  not checked again. Python code that builds `TcpTransport` itself gets no
+- **Identity check on the LAN.** On every connection, the first one and each one
+  re-opened after a lost reply or a dropped link, `*IDN?` is asked right after
+  the connection check (`*OPC?`). What it answers decides what is sent:
+
+  | `*IDN?` | Switch-offs | Everything else |
+  |---|---|---|
+  | an SPD3303X, with the serial if one is set | sent | sent |
+  | a whole identity naming another model or serial | refused | refused |
+  | no reply, or not a whole identity (cut short, a stale reply, an empty field) | sent, and the result says the identity could not be confirmed | refused |
+
+  A whole identity is maker, model, serial and version, all non-empty. A switch-off
+  is all off, output off, timer off, and the clean-up OFF after a failed
+  switch-on or a stopped soft start, with the status reads that confirm it. A
+  unit found to be another one stays refused for the rest of the call. An
+  unconfirmed one is asked again by the next command that is not a switch-off;
+  a switch-off does not ask a second time, so a silent `*IDN?` delays it by one
+  reply timeout (5 s). Python code that builds `TcpTransport` itself gets no
   check.
+- **Without a serial** any SPD3303X is accepted, also on a re-opened connection.
 - **Approvals** are kept across a change of link: with a serial set, both links
   are the same confirmed unit.
-- A bad `SPD3303X_TRANSPORT`, or `--transport usb` with `--host`, stops every
-  CLI command that opens the supply, switch-offs included. `--transport` on the
-  command line overrides a bad variable.
+- **Settings are checked at once.** Spaces around `SPD3303X_HOST` and
+  `SPD3303X_SERIAL` are dropped. A serial with a space inside, a host that
+  cannot be parsed (a bad port, no address), a bad `SPD3303X_TRANSPORT`, or
+  `--transport usb` with `--host`, stops the MCP server at startup and every CLI
+  command that opens the supply, switch-offs included. With the transport set to
+  `usb` the host is not looked at. `--transport` on the command line overrides a
+  bad variable.
 
 ## Checks on every change
 

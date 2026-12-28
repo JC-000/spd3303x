@@ -7,9 +7,11 @@ commands or reading each other's replies.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import os
 import random
+import re
 import socket
 import struct
 import sys
@@ -31,6 +33,10 @@ _REQUEST_DEV_DEP_MSG_IN = 2
 _HEADER = 12
 TRANSPORT_MODES = ("auto", "usb", "lan")
 _MODEL_FAMILY = "SPD3303X"  # the *IDN? model of the SPD3303X and SPD3303X-E
+# What a LAN unit whose identity cannot be confirmed is still sent: these lines,
+# and during a switch-off the queries that confirm them.
+OFF_LINE = re.compile(r"OUTP CH[123],OFF|TIME CH[12],OFF")
+_OFF_CONFIRM = ("*OPC?", "SYST:STAT?")
 
 
 class TransportError(Exception):
@@ -50,8 +56,16 @@ class SettingsError(TransportError):
     """The connection settings are invalid or contradict each other."""
 
 
-class WrongUnit(TransportError):
+class NotSent(TransportError):
+    """The command was refused before it left this computer."""
+
+
+class WrongUnit(NotSent):
     """What answers at the LAN address is not the supply that was asked for."""
+
+
+class IdentityUnknown(NotSent):
+    """*IDN? got no usable reply, so the unit at the LAN address is unconfirmed."""
 
 
 @dataclass
@@ -82,7 +96,7 @@ def list_usb() -> list[UsbDevice]:
         try:
             serial = _clean(dev.serial_number)
             product = _clean(dev.product)
-        except (ValueError, usb.core.USBError):
+        except (ValueError, NotImplementedError, usb.core.USBError):
             serial, product = "", ""
         found.append(UsbDevice(serial, dev.bus, dev.address, product))
     return found
@@ -130,6 +144,15 @@ class Transport:
 
     name = "transport"
     selected_by = ""  # how open_transport came to this link
+    # The identity of the unit, where the link checks it (TcpTransport).
+    identity_unknown = False  # asked, and got no usable reply
+    identity_warning = ""  # set once an OFF went to an unconfirmed unit
+
+    @contextlib.contextmanager
+    def switching_off(self):
+        """Around a switch-off: the reads that confirm it are allowed to a unit
+        whose identity cannot be confirmed."""
+        yield
 
     def write(self, line: str) -> None:
         raise NotImplementedError
@@ -296,9 +319,15 @@ class TcpTransport(Transport):
     ~0.2 s (verified), and a tool call that is refused before reaching the
     supply would otherwise do exactly that.
 
-    With `identify`, the first exchange of the session is *IDN?, and nothing
-    else is sent unless it names an SPD3303X (with `serial`, that unit). It is
-    checked once: a connection re-opened later in the session is not."""
+    With `identify`, the first exchange on every connection (the first one, and
+    each re-opened after a drop) is *IDN?, and it decides what is sent:
+
+    - an SPD3303X (with `serial`, that unit): everything;
+    - an identity naming another model or serial: nothing, switch-offs
+      included, for the rest of the session (WrongUnit);
+    - no reply, or one that is not an identity: switch-offs only (OFF lines,
+      and inside switching_off() the reads that confirm them). Anything else
+      raises IdentityUnknown and asks again; a switch-off does not ask again."""
 
     def __init__(self, host: str, port: int = SCPI_PORT, timeout: float = REPLY_TIMEOUT_S,
                  lock_timeout: float = 10.0, *, lock: _FileLock | None = None, identify: bool = False,
@@ -309,8 +338,11 @@ class TcpTransport(Transport):
         self.timeout = timeout
         self._addr = (host, port)
         self._serial = serial
+        self._identify_wanted = identify
         self._identified = not identify
+        self._silent: str | None = None  # why the last *IDN? did not confirm the unit
         self._wrong: str | None = None  # why this is not the supply asked for
+        self._switching_off = 0
         if lock is None:
             lock = _FileLock(lock_timeout)
             lock.acquire()
@@ -370,19 +402,48 @@ class TcpTransport(Transport):
         self._sock = None
         self._buf = b""
         self._dropped = True
+        # what answers on the next connection may not be what answered on this one
+        self._identified = not self._identify_wanted
 
-    def write(self, line: str) -> None:
-        if self._wrong:
-            raise WrongUnit(self._wrong)
+    @property
+    def identity_unknown(self) -> bool:
+        return not self._identified and self._silent is not None
+
+    @contextlib.contextmanager
+    def switching_off(self):
+        self._switching_off += 1
+        try:
+            yield
+        finally:
+            self._switching_off -= 1
+
+    def _open(self) -> None:
         if self._sock is None:
             if self._dropped:
                 time.sleep(0.3)  # let the supply finish with the dropped connection
                 self._dropped = False
             self._sock = self._connect()
             self._buf = b""
+
+    def write(self, line: str) -> None:
+        if self._wrong:
+            raise WrongUnit(self._wrong)
+        self._open()
+        off = OFF_LINE.fullmatch(line) is not None
         if not self._identified:
-            self._identify()
+            exempt = off or (bool(self._switching_off) and line in _OFF_CONFIRM)
+            # a switch-off asks once: it does not wait for a silent unit twice
+            if not (exempt and self._silent):
+                self._identify()
+                if not self._identified:
+                    if not exempt:
+                        raise IdentityUnknown(f"identity could not be confirmed for the unit at {self.name} "
+                                              f"({self._silent}): nothing was sent")
+                    self._open()  # a late reply must not be read as the next one
         self._send(line)
+        if off and not self._identified:
+            self.identity_warning = (f"the unit's identity could not be confirmed ({self._silent} at "
+                                     f"{self.name}): OFF was sent all the same")
 
     def _send(self, line: str) -> None:
         try:
@@ -392,25 +453,35 @@ class TcpTransport(Transport):
             raise TransportError(f"LAN write failed: {e}") from e
 
     def _identify(self) -> None:
+        """Ask *IDN?. Confirms the unit, latches a wrong one (WrongUnit), or
+        leaves it unconfirmed with the reason in _silent, the connection
+        dropped."""
         try:
             self._send("*IDN?")
             reply = self.read()
-        except NoReply as e:
-            # not NoReply: the caller's own command was never sent
-            raise TransportError(f"no reply to the identity check (*IDN?) at {self.name}: nothing else "
-                                 "was sent") from e
+        except TransportError as e:
+            self._drop()
+            self._silent = ("no reply to the identity check *IDN?" if isinstance(e, NoReply)
+                            else f"the identity check *IDN? failed: {e}")
+            return
         except BaseException:
             self._drop()  # its reply must not be read as another's
             raise
-        parts = [p.strip() for p in reply.split(",")] + ["", "", ""]
+        parts = [p.strip() for p in reply.split(",")]
+        if len(parts) < 4 or not all(parts[:4]):  # truncated, or the answer to something else
+            self._drop()
+            self._silent = f"the identity check *IDN? replied {reply!r}, which is not an identity"
+            return
         model, serial = parts[1], parts[2]
         if not model.upper().startswith(_MODEL_FAMILY):
             found = f"what answers is not an {_MODEL_FAMILY} (*IDN? replied {reply!r})"
         elif self._serial and serial != self._serial:
-            found = f"found an {model} with serial {serial!r}, not the configured serial {self._serial!r}"
+            found = (f"found an {model} with serial {serial!r}, not the configured serial {self._serial!r} "
+                     "(if that is the supply you mean, correct SPD3303X_SERIAL or --serial)")
         else:
-            self._identified = True
+            self._identified, self._silent = True, None
             return
+        self._identified = False
         self._wrong = f"wrong unit at {self.name}: {found}. Nothing else was sent to it"
         raise WrongUnit(self._wrong)
 
@@ -456,6 +527,10 @@ def choose_link(host: str | None = None, serial: str | None = None,
     is listed there, else LAN at `host`; open_transport then says which in
     selected_by). Raises SettingsError. The arguments beat the variables:
 
+    Spaces around a host or serial are dropped, and a blank one is not set. A
+    serial with a space inside is an error, and so is a host that parse_host
+    rejects, unless the link is USB only.
+
     - host alone: LAN. serial alone: USB.
     - host with serial, or `transport`: the rules of the variables, with the
       arguments in their place. An explicit host overrides
@@ -470,9 +545,14 @@ def choose_link(host: str | None = None, serial: str | None = None,
     if host and transport == "usb":
         raise SettingsError("contradictory settings: the transport is usb and a LAN host is also given. "
                             "Drop --transport or --host")
-    env_serial = os.environ.get("SPD3303X_SERIAL") or None
+    host = (host or "").strip() or None
+    serial = (serial or "").strip() or None
+    env_serial = os.environ.get("SPD3303X_SERIAL", "").strip() or None
+    used = serial or env_serial
+    if used and len(used.split()) > 1:
+        raise SettingsError(f"the serial number {used!r} (SPD3303X_SERIAL or --serial) has whitespace in it")
     if host and not serial and not transport:
-        return "lan", host, env_serial, "explicit host"
+        return "lan", _checked_host(host), env_serial, "explicit host"
     if serial and not host and not transport:
         return "usb", None, serial, "explicit usb"
     explicit_host = bool(host)
@@ -482,7 +562,9 @@ def choose_link(host: str | None = None, serial: str | None = None,
     serial = serial or env_serial
     if mode == "usb":
         return "usb", None, serial, "explicit usb"
-    host = host or os.environ.get("SPD3303X_HOST") or None
+    host = host or os.environ.get("SPD3303X_HOST", "").strip() or None
+    if host:
+        _checked_host(host)
     if mode == "lan":
         if not host:
             raise SettingsError("the transport is lan but no LAN address is given: set SPD3303X_HOST "
@@ -493,6 +575,14 @@ def choose_link(host: str | None = None, serial: str | None = None,
     if not serial:
         return "lan", host, None, "explicit host" if explicit_host else "auto: lan (no serial set)"
     return "auto", host, serial, ""
+
+
+def _checked_host(host: str) -> str:
+    try:
+        parse_host(host)
+    except TransportError as e:
+        raise SettingsError(f"bad LAN address (SPD3303X_HOST or --host): {e}") from e
+    return host
 
 
 def _listed_on_usb(serial: str) -> bool:
@@ -526,7 +616,11 @@ def open_transport(host: str | None = None, serial: str | None = None,
     lock.acquire()  # held from the USB listing to the transport that takes it over
     try:
         if _listed_on_usb(serial):
-            return UsbTransport(serial, lock_timeout=lock_timeout, lock=lock, selected_by="auto: usb")
+            try:
+                return UsbTransport(serial, lock_timeout=lock_timeout, lock=lock, selected_by="auto: usb")
+            except TransportError as e:
+                raise TransportError(f"{e}. The LAN was not tried, since the supply is listed on USB "
+                                     "(SPD3303X_TRANSPORT=lan or --transport lan uses the LAN)") from e
         return _open_lan(host, serial, lock_timeout, "auto: lan (not on USB)", lock)
     except BaseException:
         lock.release()
