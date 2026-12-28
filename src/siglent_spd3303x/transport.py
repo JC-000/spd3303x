@@ -29,6 +29,8 @@ REPLY_TIMEOUT_S = 5.0
 _DEV_DEP_MSG_OUT = 1
 _REQUEST_DEV_DEP_MSG_IN = 2
 _HEADER = 12
+TRANSPORT_MODES = ("auto", "usb", "lan")
+_MODEL_FAMILY = "SPD3303X"  # the *IDN? model of the SPD3303X and SPD3303X-E
 
 
 class TransportError(Exception):
@@ -42,6 +44,14 @@ class NoReply(TransportError):
 
 class Unreachable(TransportError):
     """Every attempt to open a LAN connection to the supply failed."""
+
+
+class SettingsError(TransportError):
+    """The connection settings are invalid or contradict each other."""
+
+
+class WrongUnit(TransportError):
+    """What answers at the LAN address is not the supply that was asked for."""
 
 
 @dataclass
@@ -119,6 +129,7 @@ class Transport:
     """Sends one SCPI line and reads one reply line."""
 
     name = "transport"
+    selected_by = ""  # how open_transport came to this link
 
     def write(self, line: str) -> None:
         raise NotImplementedError
@@ -144,7 +155,9 @@ class UsbTransport(Transport):
     """USBTMC (class FE/03/01) over the bulk endpoints. The SPD3303X has no
     interrupt endpoint, so there is no SRQ and no READ_STATUS_BYTE use here."""
 
-    def __init__(self, serial: str | None = None, timeout: float = REPLY_TIMEOUT_S, lock_timeout: float = 10.0):
+    def __init__(self, serial: str | None = None, timeout: float = REPLY_TIMEOUT_S, lock_timeout: float = 10.0,
+                 *, lock: _FileLock | None = None, selected_by: str = "explicit usb"):
+        """`lock`: the supply's lock, already held, to take over."""
         import usb.core
         import usb.util
 
@@ -167,9 +180,12 @@ class UsbTransport(Transport):
                                  + ", ".join(d.serial for d in devs))
         self.serial = devs[0].serial
         self.name = f"usb:{self.serial}"
+        self.selected_by = selected_by
         self.timeout_ms = int(timeout * 1000)
-        self._lock = _FileLock(lock_timeout)
-        self._lock.acquire()
+        if lock is None:
+            lock = _FileLock(lock_timeout)
+            lock.acquire()
+        self._lock = lock
 
         def is_ours(d) -> bool:
             try:
@@ -278,15 +294,27 @@ class TcpTransport(Transport):
     The socket is opened at the first write, not here: closing a connection
     that sent nothing makes the supply reset the next one opened within
     ~0.2 s (verified), and a tool call that is refused before reaching the
-    supply would otherwise do exactly that."""
+    supply would otherwise do exactly that.
+
+    With `identify`, the first exchange of the session is *IDN?, and nothing
+    else is sent unless it names an SPD3303X (with `serial`, that unit). It is
+    checked once: a connection re-opened later in the session is not."""
 
     def __init__(self, host: str, port: int = SCPI_PORT, timeout: float = REPLY_TIMEOUT_S,
-                 lock_timeout: float = 10.0):
+                 lock_timeout: float = 10.0, *, lock: _FileLock | None = None, identify: bool = False,
+                 serial: str | None = None, selected_by: str = "explicit host"):
+        """`lock`: the supply's lock, already held, to take over."""
         self.name = f"tcp:{host}:{port}"
+        self.selected_by = selected_by
         self.timeout = timeout
         self._addr = (host, port)
-        self._lock = _FileLock(lock_timeout)
-        self._lock.acquire()
+        self._serial = serial
+        self._identified = not identify
+        self._wrong: str | None = None  # why this is not the supply asked for
+        if lock is None:
+            lock = _FileLock(lock_timeout)
+            lock.acquire()
+        self._lock = lock
         self._sock: socket.socket | None = None
         self._dropped = False
         self._buf = b""
@@ -344,17 +372,47 @@ class TcpTransport(Transport):
         self._dropped = True
 
     def write(self, line: str) -> None:
+        if self._wrong:
+            raise WrongUnit(self._wrong)
         if self._sock is None:
             if self._dropped:
                 time.sleep(0.3)  # let the supply finish with the dropped connection
                 self._dropped = False
             self._sock = self._connect()
             self._buf = b""
+        if not self._identified:
+            self._identify()
+        self._send(line)
+
+    def _send(self, line: str) -> None:
         try:
             self._sock.sendall(line.encode("ascii") + b"\n")
         except OSError as e:
             self._drop()  # the next write opens a fresh connection
             raise TransportError(f"LAN write failed: {e}") from e
+
+    def _identify(self) -> None:
+        try:
+            self._send("*IDN?")
+            reply = self.read()
+        except NoReply as e:
+            # not NoReply: the caller's own command was never sent
+            raise TransportError(f"no reply to the identity check (*IDN?) at {self.name}: nothing else "
+                                 "was sent") from e
+        except BaseException:
+            self._drop()  # its reply must not be read as another's
+            raise
+        parts = [p.strip() for p in reply.split(",")] + ["", "", ""]
+        model, serial = parts[1], parts[2]
+        if not model.upper().startswith(_MODEL_FAMILY):
+            found = f"what answers is not an {_MODEL_FAMILY} (*IDN? replied {reply!r})"
+        elif self._serial and serial != self._serial:
+            found = f"found an {model} with serial {serial!r}, not the configured serial {self._serial!r}"
+        else:
+            self._identified = True
+            return
+        self._wrong = f"wrong unit at {self.name}: {found}. Nothing else was sent to it"
+        raise WrongUnit(self._wrong)
 
     def read(self, timeout: float | None = None) -> str:
         # Skip blank lines: an error-queue entry quotes the offending command with
@@ -391,18 +449,88 @@ class TcpTransport(Transport):
             self._lock.release()
 
 
+def choose_link(host: str | None = None, serial: str | None = None,
+                transport: str | None = None) -> tuple[str, str | None, str | None, str]:
+    """(kind, host, serial, selected_by) from the arguments and $SPD3303X_*,
+    with no I/O. kind is "usb", "lan" or "auto" (USB if the unit with `serial`
+    is listed there, else LAN at `host`; open_transport then says which in
+    selected_by). Raises SettingsError. The arguments beat the variables:
+
+    - host alone: LAN. serial alone: USB.
+    - host with serial, or `transport`: the rules of the variables, with the
+      arguments in their place. An explicit host overrides
+      $SPD3303X_TRANSPORT=usb.
+    """
+    valid = ", ".join(TRANSPORT_MODES)
+    env_mode = os.environ.get("SPD3303X_TRANSPORT") or None
+    if transport is not None and transport not in TRANSPORT_MODES:
+        raise SettingsError(f"the transport must be one of {valid}, not {transport!r}")
+    if transport is None and env_mode is not None and env_mode not in TRANSPORT_MODES:
+        raise SettingsError(f"$SPD3303X_TRANSPORT must be one of {valid}, not {env_mode!r}")
+    if host and transport == "usb":
+        raise SettingsError("contradictory settings: the transport is usb and a LAN host is also given. "
+                            "Drop --transport or --host")
+    env_serial = os.environ.get("SPD3303X_SERIAL") or None
+    if host and not serial and not transport:
+        return "lan", host, env_serial, "explicit host"
+    if serial and not host and not transport:
+        return "usb", None, serial, "explicit usb"
+    explicit_host = bool(host)
+    mode = transport or env_mode or "auto"
+    if explicit_host and mode == "usb":  # from the variable: the argument wins
+        mode = "auto"
+    serial = serial or env_serial
+    if mode == "usb":
+        return "usb", None, serial, "explicit usb"
+    host = host or os.environ.get("SPD3303X_HOST") or None
+    if mode == "lan":
+        if not host:
+            raise SettingsError("the transport is lan but no LAN address is given: set SPD3303X_HOST "
+                                "(or --host)")
+        return "lan", host, serial, "explicit host" if explicit_host else "explicit lan"
+    if not host:
+        return "usb", None, serial, "auto: usb (no host set)"
+    if not serial:
+        return "lan", host, None, "explicit host" if explicit_host else "auto: lan (no serial set)"
+    return "auto", host, serial, ""
+
+
+def _listed_on_usb(serial: str) -> bool:
+    try:
+        devices = list_usb()
+    except Exception as e:  # never "not there": that would go to the LAN
+        raise TransportError(f"cannot list USB devices: {e}. Nothing was tried on the LAN "
+                             "(SPD3303X_TRANSPORT=lan or --transport lan skips USB)") from e
+    return any(d.serial == serial for d in devices)
+
+
+def _open_lan(host: str, serial: str | None, lock_timeout: float, selected_by: str,
+              lock: _FileLock | None = None) -> Transport:
+    h, port = parse_host(host)
+    return TcpTransport(h, port, lock_timeout=lock_timeout, lock=lock, identify=True, serial=serial,
+                        selected_by=selected_by)
+
+
 def open_transport(host: str | None = None, serial: str | None = None,
-                   lock_timeout: float = 10.0) -> Transport:
-    """Open the supply. Precedence: a host argument (LAN), a serial argument
-    (USB), $SPD3303X_HOST (LAN, "addr" or "addr:port"), $SPD3303X_SERIAL (USB),
-    then the only SPD3000-series supply on USB."""
-    if not host and not serial:
-        host = os.environ.get("SPD3303X_HOST") or None
-        serial = None if host else (os.environ.get("SPD3303X_SERIAL") or None)
-    if host:
-        h, port = parse_host(host)
-        return TcpTransport(h, port, lock_timeout=lock_timeout)
-    return UsbTransport(serial, lock_timeout=lock_timeout)
+                   lock_timeout: float = 10.0, transport: str | None = None) -> Transport:
+    """Open the supply. The arguments and $SPD3303X_TRANSPORT (auto, usb, lan),
+    $SPD3303X_HOST ("addr" or "addr:port") and $SPD3303X_SERIAL decide the
+    link: see choose_link. There is no fallback to the other link once one is
+    chosen; the next call chooses again."""
+    kind, host, serial, selected_by = choose_link(host, serial, transport)
+    if kind == "usb":
+        return UsbTransport(serial, lock_timeout=lock_timeout, selected_by=selected_by)
+    if kind == "lan":
+        return _open_lan(host, serial, lock_timeout, selected_by)
+    lock = _FileLock(lock_timeout)
+    lock.acquire()  # held from the USB listing to the transport that takes it over
+    try:
+        if _listed_on_usb(serial):
+            return UsbTransport(serial, lock_timeout=lock_timeout, lock=lock, selected_by="auto: usb")
+        return _open_lan(host, serial, lock_timeout, "auto: lan (not on USB)", lock)
+    except BaseException:
+        lock.release()
+        raise
 
 
 def parse_host(host: str) -> tuple[str, int]:

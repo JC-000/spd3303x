@@ -36,6 +36,8 @@ to script the supply, or to let Claude read and drive it.
   is switched on. CH3 is not covered; lock it with `SPD3303X_CH3_ENABLED=0`.
 - **Soft start** for old or unknown equipment: the voltage rises in steps
   while the current is watched, and the output switches off if it runs away.
+- **USB or LAN, chosen per command** when both are configured: USB if the
+  supply is plugged in, else its LAN address.
 - **One lock** across USB and LAN, so the CLI and the MCP server can share the
   supply without interleaving commands.
 
@@ -110,14 +112,27 @@ supply, and it comes back when you replug. Reports of how this goes are welcome.
 
 ## Connecting
 
-The first of these that is set decides the connection:
+With nothing set, the only SPD3000-series supply on USB is used.
 
-1. `--host` or `--serial` on the command line.
-2. `$SPD3303X_HOST`, for LAN: `addr`, `addr:port` or `[v6addr]:port`.
-3. `$SPD3303X_SERIAL`, for USB: the serial number from `spd3303x devices`.
-4. Otherwise, the only SPD3000-series supply on USB.
+| Variable | Flag | Meaning |
+|---|---|---|
+| `SPD3303X_HOST` | `--host` | LAN address: `addr`, `addr:port` or `[v6addr]:port` |
+| `SPD3303X_SERIAL` | `--serial` | The supply's serial number, from `spd3303x devices` |
+| `SPD3303X_TRANSPORT` | `--transport` | `auto` (default), `usb` or `lan` |
 
-The LAN port only links at 10 Mb/s; see [docs/lan.md](docs/lan.md).
+- `usb`: USB only; the host is ignored.
+- `lan`: LAN only, at the host, which must be set.
+- `auto` with no host: USB. With a host and no serial: LAN.
+- `auto` with **both a host and a serial**: USB if the supply with that serial is
+  listed on USB, else LAN. The choice is made again for every command and every
+  MCP tool call, so you can plug or unplug the USB cable between them.
+
+On the command line, `--host` alone means LAN and `--serial` alone means USB,
+whatever the variables say. `--host` with `--serial`, or `--transport`, follows
+the rules above, with the flags in place of the variables. Over LAN, what
+answers must identify as an SPD3303X (with the serial, if one is set). The LAN
+address is never discovered. See [docs/lan.md](docs/lan.md#usb-and-lan-together),
+also for the port's 10 Mb/s limit.
 
 ## Command line
 
@@ -166,7 +181,7 @@ claude mcp add spd3303x -s local -e SPD3303X_MAX_VOLTS=14.4 -e SPD3303X_MAX_AMPS
 From a clone, the server is `/path/to/spd3303x/.venv/bin/spd3303x-mcp`. With no
 `SPD3303X_*` limit set, the limits are the hardware maximums (32 V / 3.2 A) and
 nothing asks. A project-local entry replaces the user-level one entirely, so it
-must repeat the serial or host and every other setting.
+must repeat the serial, host and every other setting.
 
 Nineteen tools cover status, measurement, setpoints, outputs, soft start, tracking mode,
 over-current protection, timer programs, memories, the front-panel display,

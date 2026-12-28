@@ -21,8 +21,8 @@ them in the environment of the CLI or the MCP server:
 - A malformed value or an unknown `SPD3303X_*` name (a typo such as
   `SPD3303X_MAX_VOLT`) is an error. So is a limit or OCP variable that is set
   but empty, or only spaces: give a number, or remove it. (`SPD3303X_HOST`,
-  `SPD3303X_SERIAL` and `SPD3303X_LOCK_FILE` may be empty, which means not
-  set.) The MCP server refuses to start, and the CLI refuses to run, rather
+  `SPD3303X_SERIAL`, `SPD3303X_TRANSPORT` and `SPD3303X_LOCK_FILE` may be
+  empty, which means not set.) The MCP server refuses to start, and the CLI refuses to run, rather
   than run without the limit you meant to set. The exceptions are the commands
   that only switch off: see [Checks on every change](#checks-on-every-change).
 - In series or parallel mode CH2 copies CH1's setpoints. A CH1 setpoint must
@@ -171,6 +171,31 @@ are not a single query). `raw` never sends a line break, which would make
 two commands. Reading and switching off still work. To run one of
 those yourself from Claude Code's `!` prompt, prefix it with `CLAUDECODE=`.
 This is a speed bump, not a lock: see [below](#what-this-does-not-protect-against).
+
+## Which link, and which supply
+
+Each CLI command and each MCP tool call opens the supply over one link, chosen
+then ([README](../README.md#connecting)), and stays on it.
+
+- **Switching between USB and LAN by itself needs a serial.** Only with both
+  `SPD3303X_HOST` and `SPD3303X_SERIAL` does the choice depend on what is on
+  USB. Without a serial there is no telling that a supply on USB is the one at
+  the host, so the LAN is used.
+- **No fallback.** A failure to list USB, to open a listed supply, or of the
+  link part-way, fails the call. The other link is not tried, for switching off
+  either. A later call chooses again.
+- **Identity check on the LAN.** Before anything else but the connection check,
+  `*IDN?` must name an SPD3303X, with the serial if one is set. Otherwise the
+  call fails and nothing else is sent, switch-offs included: switch off over
+  USB or at the front panel. A `*IDN?` that gets no reply also sends nothing
+  else. It is checked once per call: a connection re-opened during the call is
+  not checked again. Python code that builds `TcpTransport` itself gets no
+  check.
+- **Approvals** are kept across a change of link: with a serial set, both links
+  are the same confirmed unit.
+- A bad `SPD3303X_TRANSPORT`, or `--transport usb` with `--host`, stops every
+  CLI command that opens the supply, switch-offs included. `--transport` on the
+  command line overrides a bad variable.
 
 ## Checks on every change
 
@@ -429,7 +454,9 @@ processed the write, so commands never queue up behind a slow one.
 Every connection, USB or LAN, takes one exclusive lock file
 (`$SPD3303X_LOCK_FILE`, default `/tmp/spd3303x.lock`). The CLI and the MCP
 server therefore never interleave commands, even when one uses USB and the
-other uses LAN. The CLI waits up to 10 s for the lock (`spd3303x alloff` 90 s).
+other uses LAN. Where the link depends on what is on USB, the lock is taken
+before USB is listed and held by the link chosen, so no other process can get
+in between. The CLI waits up to 10 s for the lock (`spd3303x alloff` 90 s).
 `spd3303x measure` with an interval releases the supply between readings, and
 without one after every 100 readings. A CLI soft start holds it for the whole
 ramp (up to 600 s): stop it with Ctrl-C (SIGTERM and SIGHUP work too), which

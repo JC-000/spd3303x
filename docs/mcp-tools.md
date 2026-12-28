@@ -19,7 +19,10 @@ claude mcp add spd3303x -s user \
 
 `command -v spd3303x-mcp` finds the server after `uv tool install` (see the
 README). From a clone, use `/path/to/spd3303x/.venv/bin/spd3303x-mcp`.
-Use `SPD3303X_HOST=<address>` instead of `SPD3303X_SERIAL` to connect over LAN.
+To connect over LAN, add `-e SPD3303X_HOST=<address>`. With both set, each tool
+call uses USB if that supply is plugged in and the LAN otherwise; with a host
+alone, only the LAN. `SPD3303X_TRANSPORT` (`auto`, the default, `usb` or `lan`)
+limits the choice; see [lan.md](lan.md#usb-and-lan-together).
 Restart Claude Code (or run `/mcp`) to load the server. Do the same in every
 open session after an update; see [Updating](../README.md#updating).
 
@@ -57,7 +60,7 @@ on.
 
 The local entry replaces the user-scope one entirely; their `-e` settings are
 not combined. So give it every `SPD3303X_*` setting the project needs, including
-the serial or host, an OCP requirement and `SPD3303X_CH3_ENABLED=0`. To change a
+the serial and host, an OCP requirement and `SPD3303X_CH3_ENABLED=0`. To change a
 local entry that already exists, remove it first with
 `claude mcp remove spd3303x -s local`, then add it again. Then reconnect with
 `/mcp`. `claude mcp list`, run from the project's directory, shows which server
@@ -80,15 +83,16 @@ one cap, set in `claude_desktop_config.json`. Use the full path that
 ```
 
 A malformed, empty or misspelled `SPD3303X_*` limit setting stops the server at
-startup. The error goes to stderr, which the client shows as a failed server.
+startup, and so does a `SPD3303X_TRANSPORT` other than `auto`, `usb` or `lan`,
+or `lan` with no `SPD3303X_HOST`. The error goes to stderr, which the client shows as a failed server.
 
 ## Tools
 
 | Tool | Arguments | Does | Annotation |
 |---|---|---|---|
-| `spd_identify` | none | Manufacturer, model, serial, firmware and hardware version, and the connection (USB or LAN) | read-only |
+| `spd_identify` | none | Manufacturer, model, serial, firmware and hardware version, `connection` (`usb:<serial>` or `tcp:<host>:<port>`) and `selected_by`: `explicit host`, `explicit usb`, `explicit lan`, `auto: usb`, `auto: lan (not on USB)`, `auto: lan (no serial set)` or `auto: usb (no host set)` | read-only |
 | `spd_firmware_check` | none | Compares the firmware with Siglent's download page; reads the web, installs nothing ([firmware.md](firmware.md)) | read-only, open-world |
-| `spd_status` | none | Tracking mode, selected channel; for CH1/CH2: output, CV/CC while on, setpoints, live V/A/W, OCP setting, timer state, waveform display; `ocp_message` after an OCP trip; CH3 note; `cap`, approved `overrides` and the effective `limits`. A value that cannot be read is null and listed under `errors`; after two unanswered reads in a row, or once the supply cannot be reached, the rest are not read. Only the status register is essential: if it cannot be read, that is an error | read-only |
+| `spd_status` | none | `link` (`connection` and `selected_by`, as for `spd_identify`), tracking mode, selected channel; for CH1/CH2: output, CV/CC while on, setpoints, live V/A/W, OCP setting, timer state, waveform display; `ocp_message` after an OCP trip; CH3 note; `cap`, approved `overrides` and the effective `limits`. A value that cannot be read is null and listed under `errors`; after two unanswered reads in a row, or once the supply cannot be reached, the rest are not read. Only the status register is essential: if it cannot be read, that is an error | read-only |
 | `spd_measure` | `channel` 1-2, `count` 1-600, `interval_s` 0-60, `include_readings` | Mean/min/max/stdev of volts, amps and watts, with `output` (true/false) and `mode` (CV/CC, null when off), both null if the status could not be read; a `note` when the output is off, or on in parallel mode, where the CV/CC flag is not reliable. Blocks for at most 300 s and releases the supply between spaced readings | read-only |
 | `spd_lan_status` | none | IP, mask, gateway, DHCP. An error if the supply answers none of the queries | read-only |
 | `spd_timer_get` | `channel` 1-2 | The five timer steps (volts, amps, seconds) and whether the timer is off, running or paused | read-only |

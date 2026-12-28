@@ -2,7 +2,8 @@
 
 The SPD3303X's Ethernet port takes raw SCPI on TCP port 5025. Point the CLI
 or the MCP server at it with `SPD3303X_HOST=<address>` (or `--host`). USB keeps
-working alongside it, and both share one lock.
+working alongside it, and both share one lock. To switch between them by
+itself, see [USB and LAN together](#usb-and-lan-together).
 
 **The port has no password that this driver knows of.** The driver sends plain
 SCPI with no credentials, so anyone who can reach TCP 5025 can presumably switch
@@ -60,3 +61,40 @@ DHCP server. The supply keeps these settings through a power cycle. A supply
 moved to such a network with DHCP still off keeps its fixed address: the link
 comes up, but a computer on the network's own range gets "host is down" or a
 timeout. Switch DHCP on over USB, as above.
+
+## USB and LAN together
+
+Set both the address and the serial number:
+
+```sh
+SPD3303X_HOST=192.0.2.10
+SPD3303X_SERIAL=<serial from `spd3303x devices`>
+```
+
+For the MCP server, give both with `-e` (see [mcp-tools.md](mcp-tools.md#install)).
+Each command, and each MCP tool call, then uses USB if the supply with that
+serial is listed on USB, and the LAN address otherwise. `spd3303x status` and
+`spd_status` show which under `link`. `SPD3303X_TRANSPORT=usb` or `lan` (or
+`--transport`) limits the choice.
+
+- **A DHCP reservation.** The supply does not announce itself on the network,
+  so its address is never discovered. Reserve one for the supply's MAC address
+  on your DHCP server and use that in `SPD3303X_HOST`, or it may change.
+- **A serial is needed.** With a host and no serial, only the LAN is used: a
+  supply on USB might not be the one at that address.
+- **No fallback inside a command.** If the supply is listed on USB but cannot be
+  opened, or the link fails part-way, that command fails. The LAN is not tried;
+  the next command chooses again. So pulling the cable during a soft start does
+  not move it to the LAN. If the USB devices cannot be listed at all, that is an
+  error too (`SPD3303X_TRANSPORT=lan` skips USB).
+- **A supply whose serial number cannot be read** (on Linux without the udev
+  rule) counts as not on USB.
+
+### The identity check
+
+On every LAN connection by the CLI, the MCP server or `connect()`, the first
+query is `*IDN?`. The reply must name an SPD3303X (the X-E included), with the
+configured serial if there is one. Otherwise the call fails, saying what was
+found, and nothing else is sent: no setpoint, no switch-on and no switch-off.
+If the address now belongs to another device, fix the reservation or
+`SPD3303X_HOST`, and switch off over USB or at the front panel.

@@ -47,7 +47,7 @@ from pydantic import BaseModel, BeforeValidator, Field, TypeAdapter, ValidationE
 from .firmware import FirmwareCheckError, compare, fetch_page
 from .supply import (HW_MAX_AMPS, HW_MAX_VOLTS, OCP_OFF_AMPS, SPD3303X, TIMER_MAX_S, Limits, LimitError,
                      SupplyError, connect, summarize)
-from .transport import TransportError
+from .transport import TransportError, choose_link
 
 # How long an approval prompt can be answered, on either protocol.
 APPROVAL_TTL_S = 3600
@@ -655,7 +655,10 @@ mcp.middleware.insert(0, _reject_unknown_arguments)
 @mcp.tool(annotations=READ_ONLY)
 def spd_identify() -> dict:
     """Identify the supply: manufacturer, model, serial number, firmware and
-    hardware version, and whether it is reached over USB or LAN."""
+    hardware version, 'connection' (usb:<serial> or tcp:<host>:<port>) and
+    'selected_by', how that link was chosen for this call: 'explicit host',
+    'explicit usb', 'explicit lan', 'auto: usb', 'auto: lan (not on USB)',
+    'auto: lan (no serial set)' or 'auto: usb (no host set)'."""
     with supply() as psu:
         return psu.idn()
 
@@ -685,8 +688,10 @@ def spd_status() -> dict:
     (off/running/paused), waveform display, and 'ocp_message' when the
     screen shows 'Over current protect!' (an output was cut by over-current
     protection; the user clears it with an arrow key). Also this project's
-    'cap', approved 'overrides' and the effective 'limits'. A field that could
-    not be read is null and listed under 'errors'."""
+    'cap', approved 'overrides' and the effective 'limits', and 'link': the
+    'connection' used for this call and 'selected_by', how it was chosen (see
+    spd_identify). A field that could not be read is null and listed under
+    'errors'."""
     with supply() as psu:
         out = psu.snapshot()
         out["cap"] = Limits.from_env().to_dict()
@@ -1183,7 +1188,8 @@ def _stop(signum: int, frame: object) -> None:
 def main() -> None:
     try:
         Limits.from_env()  # refuse to start with a malformed or misspelled setting
-    except SupplyError as e:
+        choose_link()  # or with a connection setting that no call could use
+    except (SupplyError, TransportError) as e:
         print(f"spd3303x-mcp: {e}", file=sys.stderr)
         sys.exit(2)
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):

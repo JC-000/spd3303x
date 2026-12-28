@@ -39,7 +39,7 @@ _TRACK_BITS = {0b01: "independent", 0b11: "series", 0b10: "parallel"}
 
 
 ENV_VARS = frozenset({
-    "SPD3303X_HOST", "SPD3303X_SERIAL", "SPD3303X_LOCK_FILE", "SPD3303X_CH3_ENABLED",
+    "SPD3303X_HOST", "SPD3303X_SERIAL", "SPD3303X_TRANSPORT", "SPD3303X_LOCK_FILE", "SPD3303X_CH3_ENABLED",
     "SPD3303X_MAX_VOLTS", "SPD3303X_MAX_AMPS",
     "SPD3303X_CH1_MAX_VOLTS", "SPD3303X_CH1_MAX_AMPS", "SPD3303X_CH2_MAX_VOLTS", "SPD3303X_CH2_MAX_AMPS",
     "SPD3303X_MAX_OCP", "SPD3303X_CH1_MAX_OCP", "SPD3303X_CH2_MAX_OCP",
@@ -486,7 +486,12 @@ class SPD3303X:
         maker, model, serial = parts[:3]
         firmware, hardware = split_firmware(" ".join(p for p in parts[3:] if p))
         return {"manufacturer": maker, "model": model, "serial": serial,
-                "firmware": firmware, "hardware": hardware, "connection": self.transport.name}
+                "firmware": firmware, "hardware": hardware, **self.link()}
+
+    def link(self) -> dict:
+        """How the supply is reached, and how that was chosen."""
+        return {"connection": self.transport.name,
+                "selected_by": getattr(self.transport, "selected_by", "") or None}
 
     def status(self) -> Status:
         reply = self.query("SYST:STAT?")
@@ -539,7 +544,7 @@ class SPD3303X:
         def number(ch: int, field_name: str, cmd: str) -> float | None:
             return read(f"CH{ch} {field_name}", lambda: self._float(cmd))
 
-        out = {"tracking": st.tracking, "status_raw": f"0x{st.raw:x}", "selected": read("selected", self.selected),
+        out = {"link": self.link(), "tracking": st.tracking, "status_raw": f"0x{st.raw:x}", "selected": read("selected", self.selected),
                "channels": {}}
         for ch in (1, 2):
             cs = st.channel(ch)
@@ -1750,7 +1755,7 @@ def summarize(readings: list[Reading]) -> dict:
 
 
 def connect(host: str | None = None, serial: str | None = None, limits: Limits | None = None,
-            lock_timeout: float = 10.0) -> SPD3303X:
+            lock_timeout: float = 10.0, transport: str | None = None) -> SPD3303X:
     """Open the supply (see transport.open_transport for the precedence) with
     limits from the environment unless given, waiting up to lock_timeout
     seconds for another process using it. Close it with .transport.close()
@@ -1758,4 +1763,4 @@ def connect(host: str | None = None, serial: str | None = None, limits: Limits |
     from .transport import open_transport
 
     limits = limits or Limits.from_env()  # parse first: a bad variable must not leave the supply locked
-    return SPD3303X(open_transport(host, serial, lock_timeout), limits)
+    return SPD3303X(open_transport(host, serial, lock_timeout, transport), limits)

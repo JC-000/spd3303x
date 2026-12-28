@@ -15,7 +15,7 @@ import time
 
 from .firmware import FirmwareCheckError, compare, fetch_page
 from .supply import Limits, SupplyError, connect, summarize
-from .transport import NoReply, TransportError, list_usb
+from .transport import TRANSPORT_MODES, NoReply, SettingsError, TransportError, choose_link, list_usb
 
 
 def _positive_int(s: str) -> int:
@@ -105,6 +105,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="spd3303x", description=__doc__)
     ap.add_argument("--host", help="LAN address[:port] (default $SPD3303X_HOST, else USB)")
     ap.add_argument("--serial", help="USB serial number (default $SPD3303X_SERIAL, else the only one)")
+    ap.add_argument("--transport", choices=TRANSPORT_MODES,
+                    help="default $SPD3303X_TRANSPORT, else auto: with a host and a serial, USB if that "
+                         "supply is there, else LAN")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("devices", help="list Siglent supplies on USB without opening them")
@@ -174,6 +177,12 @@ def main(argv: list[str] | None = None) -> int:
     if refusal:
         print(f"error: {refusal}", file=sys.stderr)
         return 1
+    if args.cmd != "devices":
+        try:
+            choose_link(args.host, args.serial, args.transport)
+        except SettingsError as e:
+            ap.error(str(e))
+    chosen = {"transport": args.transport} if args.transport else {}
     powering = args.cmd in ("ramp", "on") or (args.cmd == "timer" and args.timer_cmd == "on")
     try:
         if args.cmd == "devices":
@@ -187,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{d.product or 'SPD3000'}  serial {d.serial}  bus {d.bus} address {d.address}")
             return 0
         if args.cmd == "firmware":
-            with connect(args.host, args.serial) as psu:
+            with connect(args.host, args.serial, **chosen) as psu:
                 ident = psu.idn()
             # The supply is released before the web request, so a slow page never holds the lock.
             field = " ".join(x for x in (ident["firmware"], ident["hardware"]) if x)
@@ -203,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
                 if start:
                     time.sleep(args.interval or _MEASURE_PAUSE_S)
                 try:
-                    with connect(args.host, args.serial) as psu:
+                    with connect(args.host, args.serial, **chosen) as psu:
                         readings.extend(psu.measure(args.channel) for _ in range(min(batch, args.count - start)))
                 except (SupplyError, TransportError):
                     if readings:  # show what was read before the error
@@ -215,7 +224,8 @@ def main(argv: list[str] | None = None) -> int:
         switching_off = args.cmd in ("off", "alloff") or (args.cmd == "timer" and args.timer_cmd == "off")
         limits = Limits() if switching_off else None
         with (_interruptible() if powering else contextlib.nullcontext()), \
-                connect(args.host, args.serial, limits, lock_timeout=90.0 if args.cmd == "alloff" else 10.0) as psu:
+                connect(args.host, args.serial, limits, lock_timeout=90.0 if args.cmd == "alloff" else 10.0,
+                        **chosen) as psu:
             if args.cmd == "idn":
                 _print(psu.idn())
             elif args.cmd == "status":
