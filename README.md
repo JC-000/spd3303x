@@ -120,7 +120,7 @@ With nothing set, the only SPD3000-series supply on USB is used.
 | `SPD3303X_SERIAL` | `--serial` | The supply's serial number, from `spd3303x devices` |
 | `SPD3303X_TRANSPORT` | `--transport` | `auto` (default), `usb` or `lan` |
 
-- `usb`: USB only; the host is ignored.
+- `usb`: USB only; `SPD3303X_HOST` is ignored.
 - `lan`: LAN only, at the host, which must be set.
 - `auto` with no host: USB. With a host and no serial: LAN.
 - `auto` with **both a host and a serial**: USB if the supply with that serial is
@@ -129,7 +129,9 @@ With nothing set, the only SPD3000-series supply on USB is used.
 
 On the command line, `--host` alone means LAN and `--serial` alone means USB,
 whatever the variables say. `--host` with `--serial`, or `--transport`, follows
-the rules above, with the flags in place of the variables. Over LAN, what
+the rules above, with the flags in place of the variables. Two differences:
+`--transport usb` with `--host` is a usage error, and `--host` with `--serial`
+selects as `auto` does even if `SPD3303X_TRANSPORT=usb` is set. Over LAN, what
 answers must identify as an SPD3303X (with the serial, if one is set). The LAN
 address is never discovered. See [docs/lan.md](docs/lan.md#usb-and-lan-together),
 also for the port's 10 Mb/s limit.
@@ -139,14 +141,21 @@ also for the port's 10 Mb/s limit.
 ```sh
 spd3303x status                    # mode, outputs, setpoints, live readings, limits (JSON)
 spd3303x set 1 -v 3.3 -a 0.2       # CH1 setpoints, checked and read back
-spd3303x on 1 / off 1 / alloff
+spd3303x on 1                      # switch CH1 on
+spd3303x off 1                     # switch CH1 off
+spd3303x alloff                    # every output off
 spd3303x ramp 1 -v 13.8 -a 1 -s 60 # soft start: 0 V to 13.8 V over 60 s, stops if the current runs away
 spd3303x measure 1 -n 20 -i 0.5    # statistics over 20 readings
-spd3303x track series|parallel|independent
-spd3303x save 2 / recall 2
+spd3303x track series              # CH1 and CH2 in series
+spd3303x track parallel            # CH1 and CH2 in parallel
+spd3303x track independent         # back to separate channels
+spd3303x save 2                    # store settings in memory 2
+spd3303x recall 2                  # load them again
 spd3303x ocp 1 0.25                # over-current protection: CH1 cuts off at 0.25 A
 spd3303x timer 1 set 1 5 0.2 10    # timer step 1: 5 V, 0.2 A for 10 s
-spd3303x timer 1 show|on|off
+spd3303x timer 1 show              # list the steps
+spd3303x timer 1 on                # start the program, which switches CH1 on
+spd3303x timer 1 off               # stop it and switch CH1 off
 spd3303x display 1 --wave on       # the supply's own V/I graph; --select picks the knob's channel
 spd3303x lan                       # IP / mask / gateway / DHCP
 spd3303x lan --dhcp on             # change them (over USB only)
@@ -160,6 +169,9 @@ Limits come from the environment, for example
 with `SPD3303X_MAX_OCP=1.5` CH1 and CH2 only switch on with over-current
 protection armed at or below 1.5 A (CH3 is not covered). With no `SPD3303X_*`
 limit set, the limits are the hardware maximums (32 V / 3.2 A) and nothing asks.
+CH1 and CH2 can also have their own limits, such as `SPD3303X_CH1_MAX_VOLTS` or
+`SPD3303X_CH2_MAX_AMPS`, which override the shared ones; see the
+[table in docs/safety.md](docs/safety.md#limits).
 
 `measure -i` takes 0 to 1000000 seconds. Without an interval, `measure` releases
 the supply after every 100 readings, so another program can get in. With an
